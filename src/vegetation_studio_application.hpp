@@ -1,6 +1,6 @@
 #pragma once
 
-#include "editor_ui_kit.hpp"
+#include <nane/ui_kit.hpp>
 #include "fly_camera.hpp"
 #include "performance_metrics.hpp"
 #include "project_system.hpp"

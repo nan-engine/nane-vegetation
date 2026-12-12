@@ -2136,8 +2136,8 @@ void VegetationStudioApplication::build_ui() {
 }
 
 void VegetationStudioApplication::draw_top_bar() {
-    ImGui::Begin("Studio Bar", nullptr, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    ui_kit_.brand_lockup();
+    ImGui::Begin("Studio Bar", nullptr, ImGuiWindowFlags_HorizontalScrollbar);
+    ui_kit_.brand_lockup("Vegetation");
     ImGui::SameLine(0.0F, 10.0F);
 
     ImGui::SetNextItemWidth(156.0F);
