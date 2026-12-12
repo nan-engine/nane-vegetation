@@ -6,6 +6,9 @@
 #include "runtime_scene.hpp"
 #include "scene_visibility.hpp"
 #include "vegetation_layer.hpp"
+#include "project_plugin_host.hpp"
+#include "gameplay_session.hpp"
+#include "input_actions.hpp"
 #include "studio_brush_controls.hpp"
 #include "fatal.hpp"
 #include "window_icon_sdl.hpp"
@@ -392,6 +395,23 @@ void ScopedTempPreviewDir::reset() noexcept {
     assets_dir_.clear();
 }
 
+struct VegetationStudioApplication::PreviewProviders {
+    SceneDocument scene;
+    GameplaySession gameplay;
+    InputActionSystem input;
+    FramePluginServices services{scene, gameplay, input};
+    ProjectPluginHost host;
+    const NaneScatterV1* scatter{}; // observer, valid for the host lifetime
+
+    PreviewProviders() {
+        host.load(executable_directory().value() / "preview-providers", services, true);
+        scatter = nane_service<NaneScatterV1>(host.services(), "nane.vegetation.scatter");
+        if (!scatter || !scatter->place) throw std::runtime_error("Missing Scatter preview provider");
+    }
+};
+
+VegetationStudioApplication::VegetationStudioApplication() = default;
+
 VegetationStudioApplication::~VegetationStudioApplication() noexcept {
     shutdown();
 }
@@ -735,6 +755,8 @@ void VegetationStudioApplication::initialize_gui(
         lighting,
         RenderFixture::none,
         ModelVertexFormat::automatic);
+    providers_ = std::make_unique<PreviewProviders>();
+    renderer_.bind_project_services(providers_->host.services());
     static_cast<void>(renderer_.set_subsurface_mode(SubsurfaceMode::full_resolution));
 
 
@@ -1023,7 +1045,7 @@ void VegetationStudioApplication::update_arena_scene_if_dirty() {
             const float side = static_cast<float>(grid) * pitch;
             const VegetationLayer layer{.seed = baked_recipe.seed, .width = side, .depth = side, .tile_pitch = pitch};
             for (unsigned i = 0; i < grid * grid; ++i) {
-                if (const auto transform = vegetation_placement(layer, i))
+                if (const auto transform = vegetation_placement(*providers_->scatter, layer, i))
                     push_transform(*transform, preview_lod_relative_paths_[0], i);
             }
             half_span = side * 0.5F;
@@ -3139,7 +3161,9 @@ void VegetationStudioApplication::shutdown() noexcept {
         imgui_initialized_ = false;
     }
 
+    renderer_.bind_project_services({});
     renderer_.shutdown();
+    providers_.reset();
     window_.reset();
 
     if (sdl_initialized_) {

@@ -121,3 +121,10 @@ Gold dots mark recent crown picks while the studio generates the six LODs and te
 Build on Windows x64 with Visual Studio 2022 Desktop development with C++, CMake and the Release [NaneTools SDK](https://github.com/nan-engine/nane/blob/main/docs/ENGINE_MODULES.md). Run `scripts\build_windows.cmd` from this repository. The application and its private runtime are in `build\windows-release\bin`. Open the studio directly or select it in Nain Launcher.
 
 To distribute a tagged build, put the application EXE, DLLs, resource directories and licenses at the root of `nane-vegetation-windows-x64.zip` and attach it to the matching GitHub Release.
+
+## Preview providers in 0.1.2
+
+Build with the Nane Tools 0.1.8 Release SDK. The studio uses the official Vegetation and Scatter
+1.0.0 DLLs in its private preview directory. CMake verifies the package SHA-256. For an offline
+build set NANE_SCATTER_PACKAGE to the downloaded Scatter release ZIP before invoking the build script.
+The studio never loads DLLs from the game being edited.

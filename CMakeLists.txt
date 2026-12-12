@@ -1,9 +1,33 @@
 cmake_minimum_required(VERSION 3.22)
-project(vegetation_studio VERSION 0.1.1 LANGUAGES C CXX)
+project(vegetation_studio VERSION 0.1.2 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(NaneTools CONFIG REQUIRED)
+if(NOT EXISTS "${NaneTools_DIR}/../include/nane_vegetation.h")
+    message(FATAL_ERROR "Vegetation Studio requires NaneTools 0.1.8 or newer")
+endif()
+
+# Preview uses the same released providers as projects, independently of any
+# open project's untrusted code or settings. Allow a verified offline ZIP.
+set(NANE_SCATTER_PACKAGE "" CACHE FILEPATH "Local Nane Scatter 1.0.0 release ZIP")
+set(scatter_sha 01823546354936ae182270f9de5b8cc29997bb01f3048748b57ca62cd3759b04)
+if(NOT NANE_SCATTER_PACKAGE)
+    set(NANE_SCATTER_PACKAGE "${CMAKE_BINARY_DIR}/scatter-1.0.0.zip")
+    file(DOWNLOAD
+        "https://github.com/nan-engine/nane-plugin-scatter/releases/download/1.0.0/nane-plugin-scatter-1.0.0-windows-x64.zip"
+        "${NANE_SCATTER_PACKAGE}" EXPECTED_HASH "SHA256=${scatter_sha}" TLS_VERIFY ON)
+endif()
+file(SHA256 "${NANE_SCATTER_PACKAGE}" actual)
+if(NOT actual STREQUAL scatter_sha)
+    message(FATAL_ERROR "Wrong Scatter package checksum")
+endif()
+set(preview "${CMAKE_BINARY_DIR}/preview-providers")
+file(ARCHIVE_EXTRACT INPUT "${NANE_SCATTER_PACKAGE}" DESTINATION "${preview}")
+file(READ "${preview}/nane.plugins.json" graph)
+string(JSON graph SET "${graph}" packages scatter enabled true)
+file(WRITE "${preview}/nane.plugins.json" "${graph}\n")
+
 find_package(NaneUiKit 1 CONFIG QUIET HINTS "${CMAKE_CURRENT_SOURCE_DIR}/../nane-ui-kit" "${NaneTools_DIR}/../ui-kit")
 if(NOT NaneUiKit_FOUND)
     include(FetchContent)
@@ -40,6 +64,7 @@ target_include_directories(nane_vegetation_studio BEFORE PRIVATE "${NaneUiKit_DI
 nane_configure_host(nane_vegetation_studio)
 
 add_custom_target(vegetation_studio_assets
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${preview}" "${CMAKE_BINARY_DIR}/bin/preview-providers"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/assets" "${CMAKE_BINARY_DIR}/bin/vegetation_studio"
     VERBATIM)

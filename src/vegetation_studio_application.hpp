@@ -82,7 +82,7 @@ private:
 
 class VegetationStudioApplication final {
 public:
-    VegetationStudioApplication() = default;
+    VegetationStudioApplication();
     ~VegetationStudioApplication() noexcept;
 
     VegetationStudioApplication(const VegetationStudioApplication&) = delete;
@@ -154,6 +154,8 @@ private:
 
     VegetationStudioCliOptions options_{};
     std::unique_ptr<SDL_Window, VegStudioWindowDeleter> window_{};
+    struct PreviewProviders;
+    std::unique_ptr<PreviewProviders> providers_;
     Renderer renderer_{};
     EditorUiKit ui_kit_{};
     RenderPreview foliage_preview_{};
