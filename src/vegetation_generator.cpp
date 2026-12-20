@@ -1,5 +1,8 @@
 #include "vegetation_generator.hpp"
+#include "plant_growth.hpp"
+#include "plant_canopy.hpp"
 #include "vegetation_surface_picker.hpp"
+#include "asset_preparation.hpp"
 
 #include "cooked_texture_asset.hpp"
 #include "gpu_grass.hpp"
@@ -20,7 +23,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -340,10 +345,10 @@ private:
             return false;
         }
     }
-    std::filesystem::path temp_path = target_path;
-    temp_path += ".tmp";
+    auto temp_path = target_path;
+    temp_path += "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp";
     {
-        std::ofstream stream(temp_path, std::ios::binary | std::ios::trunc);
+        std::ofstream stream(temp_path, std::ios::binary | std::ios::noreplace);
         if (!stream) {
             error = "Failed to open temporary file for writing: " + path_to_generic_utf8(temp_path);
             return false;
@@ -351,7 +356,7 @@ private:
         if (!bytes.empty()) {
             stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         }
-        stream.flush();
+        stream.close();
         if (!stream) {
             std::filesystem::remove(temp_path, ec);
             error = "Failed while flushing bytes to temporary file.";
@@ -438,22 +443,6 @@ private:
     return glm::vec4(ortho, 1.0F);
 }
 
-enum class BotanicalSpecies : std::uint8_t {
-    hazel_shrub = 0,
-    arid_scrub = 1,
-    silver_birch = 2,
-    ancient_oak = 3,
-    sugar_maple = 4,
-    nordic_pine = 5,
-    alpine_spruce = 6,
-    coconut_palm = 7,
-    date_palm = 8,
-    woodland_fern = 9,
-    wetland_reed = 10,
-    fescue_grass = 11,
-    steppe_grass = 12,
-};
-
 [[nodiscard]] bool contains_ascii_ci(const std::string_view haystack, const std::string_view needle) noexcept {
     if (needle.empty() || needle.size() > haystack.size()) {
         return false;
@@ -476,6 +465,7 @@ enum class BotanicalSpecies : std::uint8_t {
 }
 
 [[nodiscard]] BotanicalSpecies classify_botanical_species(const VegetationRecipe& recipe) noexcept {
+    if (recipe.graph) return recipe.graph->botany;
     const std::string_view slug = recipe.asset_slug;
     switch (recipe.archetype) {
     case VegetationArchetype::bush:
@@ -557,6 +547,7 @@ enum class BotanicalSpecies : std::uint8_t {
     case BotanicalSpecies::silver_birch:
         return 0U;
     case BotanicalSpecies::ancient_oak:
+    case BotanicalSpecies::weeping_willow:
     case BotanicalSpecies::sugar_maple:
         return 1U;
     case BotanicalSpecies::nordic_pine:
@@ -566,6 +557,7 @@ enum class BotanicalSpecies : std::uint8_t {
     case BotanicalSpecies::date_palm:
         return 3U;
     case BotanicalSpecies::hazel_shrub:
+    case BotanicalSpecies::flowering_cherry:
     case BotanicalSpecies::arid_scrub:
     case BotanicalSpecies::woodland_fern:
     case BotanicalSpecies::wetland_reed:
@@ -584,6 +576,8 @@ enum class BotanicalSpecies : std::uint8_t {
     }
     switch (species) {
     case BotanicalSpecies::silver_birch:
+    case BotanicalSpecies::weeping_willow:
+    case BotanicalSpecies::flowering_cherry:
         return 0U;
     case BotanicalSpecies::ancient_oak:
     case BotanicalSpecies::sugar_maple:
@@ -656,11 +650,25 @@ enum class BotanicalSpecies : std::uint8_t {
     return std::clamp(d2 - d1, 0.0F, 1.0F);
 }
 
-struct AtlasTileUv {
-    float u0 = 0.0F;
-    float u1 = 1.0F;
-    float v_base = 0.0F; // inUv.y corresponding to bottom edge of tile (t_along = 0)
-    float v_tip = 1.0F;  // inUv.y corresponding to top edge of tile (t_along = 1)
+// On snowy plants both the sheltered, vertical bark and an exposed branch
+// wrap share one PBR set. Keep V tileable along the axis in both regions.
+constexpr float snow_branch_u = .625F;
+constexpr float young_bark_u = .20F;
+constexpr float bark_gutter = .012F;
+
+struct TrunkRoot {
+    unsigned parent{};
+    glm::vec3 direction{};
+};
+
+struct TubeGrowth {
+    bool tapered = false;
+    bool planted = false;
+    float snow = 0.F;
+    BranchCollar collar{};
+    std::span<const TrunkRoot> roots{};
+    bool birch = false;
+    bool young = false;
 };
 
 struct MeshAccumulator final {
@@ -698,10 +706,12 @@ struct MeshAccumulator final {
         const float collar_freq = 0.0F,
         const float buttress_amp = 0.0F,
         const float buttress_lobes = 5.0F,
-        const float u_repeat = 1.0F) {
+        const float u_repeat = 1.0F,
+        const TubeGrowth growth = {}) {
         if (points.size() < 2U || points.size() != radii.size() || ring_segments < 3U) {
             return;
         }
+        const auto& [tapered,planted,snow,collar,roots,birch,young] = growth;
         const std::size_t ring_stride = static_cast<std::size_t>(ring_segments) + 1U;
         const std::uint32_t base_vertex = static_cast<std::uint32_t>(vertices.size());
 
@@ -710,8 +720,35 @@ struct MeshAccumulator final {
             ? glm::vec3(1.0F, 0.0F, 0.0F)
             : glm::vec3(0.0F, 0.0F, 1.0F);
         glm::vec3 frame_u = safe_normalize(glm::cross(ref_axis, prev_tangent), glm::vec3(1.0F, 0.0F, 0.0F));
+        float u_origin = 0.F, u_span = u_repeat;
+        bool exposed = false;
+        if (snow > 0.F) {
+            // Start the seam underneath the limb, then parallel transport it.
+            // Reorienting every ring independently would twist vertical tips.
+            const auto axis = safe_normalize(points.back() - points.front(),prev_tangent);
+            exposed = std::abs(axis.y) < .82F && std::abs(prev_tangent.y) < .99F;
+            if (exposed)
+                frame_u = safe_normalize(prev_tangent * prev_tangent.y - glm::vec3(0,1,0),frame_u);
+            u_origin = (exposed ? snow_branch_u : 0.F) + bark_gutter;
+            u_span = (exposed ? 1.F - snow_branch_u : snow_branch_u) - 2.F * bark_gutter;
+        }
+        if (birch) {
+            if (young) {
+                u_origin = bark_gutter;
+                u_span = young_bark_u-2.F*bark_gutter;
+                exposed = false;
+            } else {
+                u_origin = young_bark_u+bark_gutter+u_origin*(1.F-young_bark_u-2.F*bark_gutter);
+                u_span = std::min(1.F,u_span)*(1.F-young_bark_u-2.F*bark_gutter);
+            }
+        }
         glm::vec3 frame_v = safe_normalize(glm::cross(prev_tangent, frame_u), glm::vec3(0.0F, 0.0F, 1.0F));
 
+        // A terminal cone needs a single tip instead of a short ring and
+        // another cap. Thick sawed-off branches retain their full profile.
+        const bool cone = tapered && radii.back() <= .31F * radii.front() &&
+            radii.back() < glm::distance(points.back(),points[points.size()-2]) * .22F;
+        const auto rings = points.size() - std::size_t(cone);
         float accum_length = 0.0F;
         for (std::size_t r = 0U; r < points.size(); ++r) {
             if (r > 0U) {
@@ -741,6 +778,11 @@ struct MeshAccumulator final {
             frame_v = safe_normalize(glm::cross(tangent, frame_u), frame_v);
             frame_u = safe_normalize(glm::cross(frame_v, tangent), frame_u);
             prev_tangent = tangent;
+            if (r == rings) break;
+            const auto lo = r > 0 ? r - 1 : 0;
+            const auto hi = std::min(r + 1U,points.size() - 1U);
+            const float slope = tapered ? std::clamp((radii[lo] - radii[hi]) /
+                std::max(.001F,glm::distance(points[lo],points[hi])), -.86F,.86F) : 0.F;
 
             const float frac = static_cast<float>(r) / static_cast<float>(points.size() - 1U);
             float radius = std::max(0.002F, radii[r]);
@@ -762,19 +804,50 @@ struct MeshAccumulator final {
                 const glm::vec3 radial = frame_u * c + frame_v * sn;
                 float mod = 1.0F;
                 if (buttress_amp > 0.0F && buttress_decay > 0.0F) {
-                    const float flute = 0.5F + 0.5F * std::cos(angle * buttress_lobes + 0.35F);
-                    mod += buttress_amp * buttress_decay * buttress_decay * (flute * flute);
+                    if (roots.empty()) {
+                        const float flute = 0.5F + 0.5F * std::cos(angle * buttress_lobes + 0.35F);
+                        mod += buttress_amp * buttress_decay * buttress_decay * (flute * flute);
+                    } else {
+                        // Carry the same individual shoulders into the trunk
+                        // even after the small roots have faded from the LOD.
+                        float align = 0.F;
+                        for (const auto& root : roots) align = std::max(align,glm::dot(root.direction,radial));
+                        const float fourth = align*align*align*align;
+                        mod += .69F * buttress_amp * buttress_decay * buttress_decay * fourth * fourth;
+                    }
                 } else if (r == 0U && collar_amp == 0.0F) {
                     mod += 0.12F * std::cos(angle * 4.0F);
                 }
-                const glm::vec3 pos = points[r] + radial * (radius * mod);
+                // Give the cap a shallow rounded ridge without another mesh,
+                // material or draw. Keep the underside attached to the fork.
+                const float cap = exposed ? snow * std::min(.046F, radius * .36F) *
+                    glm::smoothstep(.08F,.88F,radial.y) : 0.F;
+                glm::vec3 pos = points[r] + radial * (radius * mod) + glm::vec3(0, cap, 0);
+                if (planted && r == 0U) {
+                    // Sink the entire open base even on leaning trunks. Retain
+                    // some slope for near-horizontal shoots to avoid folding
+                    // opposite vertices onto each other in the soil plane.
+                    const float inset = std::clamp(.13F*radius,.003F,.045F);
+                    pos.y = points.front().y - inset - .24F*(1.F-radial.y)*radius;
+                }
                 const glm::vec3 d_theta = -frame_u * sn + frame_v * c;
-                const glm::vec4 tan = compute_tangent_from_normal(radial, d_theta);
-                static_cast<void>(add_vertex(pos, radial, glm::vec2(u_norm * u_repeat, v_coord), tan));
+                auto normal = tapered ? safe_normalize(radial + tangent * slope, radial) : radial;
+                if (collar.strength > 0.F && accum_length < 3.2F*(collar.radius+radii.front())) {
+                    const auto offset = pos-points.front();
+                    const auto outward = offset-collar.parent_tangent*glm::dot(offset,collar.parent_tangent);
+                    const float band = std::max(.001F,radii.front()*1.65F);
+                    const float near = 1.F-glm::smoothstep(0.F,band,glm::length(outward)-collar.radius);
+                    const auto parent_normal = safe_normalize(outward,normal);
+                    const float blend = near*collar.strength;
+                    pos += radial*(radius*.21F*blend);
+                    normal = safe_normalize(glm::mix(normal,parent_normal,blend*.79F),normal);
+                }
+                const glm::vec4 tan = compute_tangent_from_normal(normal, d_theta);
+                static_cast<void>(add_vertex(pos, normal, glm::vec2(u_origin + u_norm * u_span, v_coord), tan));
             }
         }
 
-        for (std::size_t r = 0U; r + 1U < points.size(); ++r) {
+        for (std::size_t r = 0U; r + 1U < rings; ++r) {
             const std::uint32_t row0 = base_vertex + static_cast<std::uint32_t>(r * ring_stride);
             const std::uint32_t row1 = row0 + static_cast<std::uint32_t>(ring_stride);
             for (std::uint32_t s = 0U; s < ring_segments; ++s) {
@@ -788,13 +861,13 @@ struct MeshAccumulator final {
         }
 
         // Tip cap so open tube ends never reveal hollow backfaces from above
-        const std::size_t last_ring = points.size() - 1U;
+        const std::size_t last_ring = rings - 1U;
         const std::uint32_t top_row = base_vertex + static_cast<std::uint32_t>(last_ring * ring_stride);
-        const glm::vec3 tip_pos = points.back() + prev_tangent * (radii.back() * 0.72F);
+        const glm::vec3 tip_pos = cone ? points.back() : points.back() + prev_tangent * (radii.back() * 0.72F);
         const std::uint32_t tip_idx = add_vertex(
             tip_pos,
             prev_tangent,
-            glm::vec2(0.5F * u_repeat, accum_length * uv_scale_v + 0.05F),
+            glm::vec2(u_origin + 0.5F * u_span, accum_length * uv_scale_v + 0.05F),
             compute_tangent_from_normal(prev_tangent, frame_u));
         for (std::uint32_t s = 0U; s < ring_segments; ++s) {
             add_triangle_ccw(top_row + s, top_row + s + 1U, tip_idx);
@@ -835,7 +908,9 @@ struct MeshAccumulator final {
         const float spherize_weight,
         const std::uint32_t cols,
         const std::uint32_t rows,
-        const AtlasTileUv& tile_uv) {
+        const AtlasTileUv& tile_uv,
+        bool gravity_in_world,
+        std::span<const SprigProfile::Width> profile) {
         const std::uint32_t nc = std::max(1U, cols);
         const std::uint32_t nr = std::max(1U, rows);
         const std::uint32_t stride = nc + 1U;
@@ -851,31 +926,70 @@ struct MeshAccumulator final {
             face_n = -face_n;
         }
 
+        // Turn the whole shoot towards gravity, then distribute the arch
+        // along equal-length chords. Adding vertical displacement to each
+        // row used to stretch hanging leaves and collapse ascending ones.
+        auto along = axis_v;
+        float curvature = 0.F;
+        if (gravity_in_world) {
+            const float inv_length = 1.F/std::max(.001F,length);
+            const auto down = glm::vec3(0,-1,0)+axis_v*axis_v.y;
+            along = safe_normalize(axis_v+down*(gravity_droop*inv_length),axis_v);
+            axis_u = safe_normalize(axis_u-(axis_v+along)*
+                (glm::dot(axis_u,along)/(1.F+glm::dot(axis_v,along))),axis_u);
+            face_n = glm::cross(axis_u,along);
+            curvature = std::clamp((kPi*arch_camber+face_n.y*gravity_droop)*inv_length,-.79F,.79F);
+        }
+        auto spine = stem_base;
         const std::uint32_t base_v = static_cast<std::uint32_t>(vertices.size());
         for (std::uint32_t j = 0U; j <= nr; ++j) {
             const float tv = static_cast<float>(j) / static_cast<float>(nr);
-            const float env_u = 0.56F + 0.44F * std::sin(std::clamp(0.10F + 0.86F * tv, 0.0F, 1.0F) * kPi);
-            const float camber = std::sin(tv * kPi) * arch_camber - (tv * tv) * gravity_droop;
-            const float d_camber = (kPi * std::cos(tv * kPi) * arch_camber - 2.0F * tv * gravity_droop) /
-                                   std::max(0.05F, length);
-            const glm::vec3 spine_tan = safe_normalize(axis_v + face_n * d_camber, axis_v);
+            const float env_u = gravity_in_world ? 1.F :
+                0.56F + 0.44F * std::sin(std::clamp(0.10F + 0.86F * tv, 0.0F, 1.0F) * kPi);
+            if (gravity_in_world && j) {
+                const float mid = tv-.5F/float(nr);
+                spine += safe_normalize(along+face_n*(curvature*(1.F-2.F*mid)),along)*(length/float(nr));
+            }
+            const float arch = std::sin(tv*kPi)*arch_camber, fall = tv*tv*gravity_droop;
+            const float lift = kPi*std::cos(tv*kPi)*arch_camber, drop = 2.F*tv*gravity_droop;
+            // V1 stores droop in the local normal direction. Keep its scalar
+            // evaluation order for identical meshes on a legacy re-export.
+            const auto tangent = gravity_in_world ? along + face_n*(curvature*(1.F-2.F*tv)) :
+                axis_v + face_n*((lift-drop)/std::max(.05F,length));
+            const auto spine_tan = safe_normalize(tangent,axis_v);
 
             for (std::uint32_t i = 0U; i <= nc; ++i) {
-                const float tu = static_cast<float>(i) / static_cast<float>(nc);
-                const float su = tu * 2.0F - 1.0F;
-                const float cup = -lateral_cup * su * su * (0.4F + 0.6F * std::sin(tv * kPi));
-                const glm::vec3 pos =
+                float tu = static_cast<float>(i) / static_cast<float>(nc);
+                const float full = tu * 2.0F - 1.0F;
+                float su = full;
+                if (!profile.empty()) {
+                    // Slide on the existing fold. A pure UV crop would stretch
+                    // the shoot, and re-evaluating the parabola would flatten it.
+                    su *= profile[j][full > 0 ? 1 : 0];
+                    tu = .5F*(1.F+su);
+                }
+                const float cup = -lateral_cup * full * su * (gravity_in_world ?
+                    (nc > 1 ? .66F+.34F*std::sin(tv*kPi) : 0.F) : 0.4F + 0.6F * std::sin(tv * kPi));
+                auto pos =
                     stem_base +
                     axis_v * (tv * length) +
-                    axis_u * (su * half_width * env_u) +
-                    face_n * (camber + cup);
+                    axis_u * (su * half_width * env_u);
+                if (gravity_in_world) {
+                    pos = spine + axis_u * (su * half_width) + face_n * cup;
+                } else {
+                    pos += face_n * ((arch - fall) + cup);
+                }
                 const glm::vec3 lateral_tan = safe_normalize(
                     axis_u + face_n * (-2.0F * su * lateral_cup / std::max(0.04F, half_width)),
                     axis_u);
                 const glm::vec3 sheet_n = safe_normalize(glm::cross(lateral_tan, spine_tan), face_n);
                 glm::vec3 sph_n = safe_normalize(pos - lobe_center, glm::vec3(0.0F, 1.0F, 0.0F));
                 // Keep spherical puff normals in the card's front hemisphere so two-sided shading never flips dark.
-                if (glm::dot(sph_n, sheet_n) < 0.0F) {
+                if (gravity_in_world) {
+                    // Use a continuous hemisphere projection across the
+                    // entire blade, including its backlit silhouette.
+                    sph_n = outward_approx - sheet_n*std::min(0.F,glm::dot(outward_approx,sheet_n));
+                } else if (glm::dot(sph_n, sheet_n) < 0.0F) {
                     sph_n = -sph_n;
                 }
                 const float safe_sph = std::min(std::clamp(spherize_weight, 0.0F, 1.0F), 0.50F);
@@ -910,7 +1024,8 @@ struct MeshAccumulator final {
         const glm::vec3 outward_center,
         const float spherize_weight,
         const std::uint32_t width_divs,
-        const AtlasTileUv& tile_uv) {
+        const AtlasTileUv& tile_uv,
+        const bool continuous_frame = false) {
         if (spine_pts.size() < 2U || spine_pts.size() != side_dirs.size() ||
             spine_pts.size() != half_widths.size()) {
             return;
@@ -930,7 +1045,7 @@ struct MeshAccumulator final {
                 side_dirs[j] - spine_tan * glm::dot(side_dirs[j], spine_tan),
                 glm::vec3(1.0F, 0.0F, 0.0F));
             glm::vec3 face_up = safe_normalize(glm::cross(side, spine_tan), glm::vec3(0.0F, 1.0F, 0.0F));
-            if (face_up.y < -0.15F) {
+            if (!continuous_frame && face_up.y < -0.15F) {
                 face_up = -face_up;
             }
             const float hw = std::max(0.002F, half_widths[j]);
@@ -975,6 +1090,10 @@ struct MeshAccumulator final {
 };
 
 struct FoliageClusterSpec {
+    LeafSource source{};
+    unsigned node{};
+    bool procedural = false;
+    float snow = 0.F;
     glm::vec3 center{0.0F};      // Stem attachment / cluster anchor point
     glm::vec3 lobe_center{0.0F}; // Dome/cloudlet center for spherized vertex normals
     glm::vec3 forward_dir{0.0F, 1.0F, 0.0F};
@@ -987,12 +1106,14 @@ struct FoliageClusterSpec {
     float spherize_weight = 0.65F;
     float roll_angle = 0.0F;
     glm::vec3 color_srgb{0.25F, 0.50F, 0.16F};
+    glm::vec3 palette_key{};
     float ao_factor = 1.0F;
     float dryness = 0.0F;
     bool is_dry_skirt = false;
     bool is_palm_frond = false;
     bool divided_frond = false;
     bool is_ribbon_frond = false;
+    bool is_sedge = false;
     float tip_twist = 0.0F;
     float side_curve = 0.0F;
     float frond_arch = 0.55F;
@@ -1003,10 +1124,12 @@ struct FoliageClusterSpec {
 };
 
 struct AtlasTileStyle {
+    LeafSource source{};
     glm::vec3 color_srgb{0.28F, 0.55F, 0.18F};
     float ao = 1.0F;
     float dryness = 0.0F;
     bool dry_skirt = false;
+    float snow = 0.F;
 };
 
 [[nodiscard]] float evaluate_stroke_weight(
@@ -1042,11 +1165,35 @@ struct EvaluatedClusterAppearance {
     const float height_01,
     const float radial_01,
     const float cluster_jitter,
-    const bool force_dry_skirt) noexcept {
+    const bool force_dry_skirt,
+    const GrowthNode* source = nullptr,
+    bool summer_reference = false) noexcept {
     EvaluatedClusterAppearance out{};
     const float h = std::clamp(height_01, 0.0F, 1.0F);
     glm::vec3 base_col = glm::mix(recipe.leaf_base_srgb, recipe.leaf_tip_srgb, h);
-    base_col = glm::mix(base_col, recipe.leaf_autumn_srgb, std::clamp(recipe.autumn_amount, 0.0F, 1.0F));
+    float autumn = recipe.autumn_amount;
+    if (recipe.graph) {
+        const float pigment = std::clamp(.56F * h + .44F * cluster_jitter, 0.F, 1.F);
+        switch (summer_reference ? Season::summer : recipe.graph->season) {
+        case Season::spring:
+            base_col = glm::mix(base_col, glm::vec3(.56F,.76F,.24F), .30F + .22F*pigment);
+            autumn = 0;
+            break;
+        case Season::summer: autumn = 0; break;
+        case Season::autumn: {
+            const float response = source ? source->autumn_response : 1.F;
+            base_col = glm::mix(base_col, glm::vec3(.97F,.68F,.105F), response * (.46F + .41F*h));
+            autumn = response * std::clamp(.27F + .74F*cluster_jitter + .18F*autumn - .24F*h, 0.F, 1.F);
+            break;
+        }
+        case Season::winter:
+            base_col = glm::mix(base_col, glm::vec3(.17F,.28F,.26F), .34F);
+            autumn = 0;
+            break;
+        default: break;
+        }
+    }
+    base_col = glm::mix(base_col, recipe.leaf_autumn_srgb, std::clamp(autumn, 0.0F, 1.0F));
     float dry = std::clamp(recipe.dryness_amount, 0.0F, 1.0F);
     if (force_dry_skirt) {
         dry = std::max(dry, 0.90F);
@@ -1059,6 +1206,13 @@ struct EvaluatedClusterAppearance {
     base_col.g = std::clamp(base_col.g + jit * 0.72F, 0.02F, 0.98F);
     base_col.b = std::clamp(base_col.b - jit * 0.42F, 0.02F, 0.98F);
 
+    // A brush stroke should still override a node's explicit pigmentation.
+    if (source) {
+        const auto& p = source->pigment;
+        const glm::vec3 pigment(p[0],p[1],p[2]);
+        base_col = glm::mix(base_col,pigment*(.89F+cluster_jitter*.18F),source->pigment_mix) *
+                   (1.F+source->tint*.52F);
+    }
     // Keep pigment independent of how much sky the cluster sees.
     const float outer_ao = glm::mix(
         1.0F - 0.58F * recipe.crown_ao,
@@ -1100,7 +1254,7 @@ struct EvaluatedClusterAppearance {
 template <std::size_t MaxTiles>
 void build_tile_palette(
     std::vector<FoliageClusterSpec>& clusters,
-    std::array<AtlasTileStyle, MaxTiles>& out_tiles) {
+    std::array<AtlasTileStyle, MaxTiles>& out_tiles, std::size_t limit = MaxTiles) {
     if (clusters.empty()) {
         for (std::size_t i = 0U; i < MaxTiles; ++i) {
             out_tiles[i] = AtlasTileStyle{};
@@ -1109,11 +1263,15 @@ void build_tile_palette(
     }
 
     const auto style_dist_sq = [](const FoliageClusterSpec& a, const FoliageClusterSpec& b) noexcept {
-        const glm::vec3 d = a.color_srgb - b.color_srgb;
+        const glm::vec3 d = a.procedural ? a.palette_key - b.palette_key : a.color_srgb - b.color_srgb;
         const float dd = a.dryness - b.dryness;
         const float da = a.ao_factor - b.ao_factor;
         const float sd = (a.is_dry_skirt != b.is_dry_skirt) ? 2.5F : 0.0F;
-        return glm::dot(d, d) + dd * dd * 0.65F + da * da * 0.35F + sd;
+        const float snow = a.snow - b.snow;
+        // A leaf and a needle can have identical pigmentation. Reserve a
+        // tile for each shape before refining its colour distribution.
+        return glm::dot(d, d) + dd * dd * 0.65F + da * da * 0.35F + sd +
+               snow * snow + (a.source == b.source ? 0.F : 16.F);
     };
 
     std::array<std::size_t, MaxTiles> chosen_indices{};
@@ -1125,7 +1283,7 @@ void build_tile_palette(
         min_dist_sq[c] = style_dist_sq(clusters[c], clusters[0U]);
     }
 
-    while (chosen_count < MaxTiles && chosen_count < clusters.size()) {
+    while (chosen_count < std::min(MaxTiles,limit) && chosen_count < clusters.size()) {
         std::size_t best_idx = 0U;
         float best_d2 = -1.0F;
         for (std::size_t c = 0U; c < clusters.size(); ++c) {
@@ -1148,12 +1306,14 @@ void build_tile_palette(
     }
 
     for (std::size_t t = 0U; t < MaxTiles; ++t) {
-        const auto& src = clusters[chosen_indices[t % chosen_count]];
+        const auto& src = clusters[chosen_indices.at(t % chosen_count)];
         out_tiles[t] = AtlasTileStyle{
+            .source = src.source,
             .color_srgb = src.color_srgb,
             .ao = src.ao_factor,
             .dryness = src.dryness,
             .dry_skirt = src.is_dry_skirt,
+            .snow = src.snow,
         };
     }
 
@@ -1171,33 +1331,39 @@ void build_tile_palette(
     }
 }
 
-[[nodiscard]] AtlasTileUv tile_uv_bounds(
-    const std::uint32_t tile_index,
-    const std::uint32_t atlas_resolution,
-    const bool is_palm) noexcept {
-    const float inv_res = 1.0F / static_cast<float>(atlas_resolution);
-    const std::uint32_t cols = is_palm ? 1U : 4U;
-    const std::uint32_t rows = is_palm ? 8U : 4U;
-    const std::uint32_t clamped = tile_index % (cols * rows);
-    const std::uint32_t tx = clamped % cols;
-    const std::uint32_t ty = clamped / cols;
-    const std::uint32_t tile_w = atlas_resolution / cols;
-    const std::uint32_t tile_h = atlas_resolution / rows;
-    const std::uint32_t guard_x = std::max(4U, (is_palm ? tile_h : tile_w) / 16U);
-    const std::uint32_t guard_y = std::max(4U, tile_h / 16U);
+// Measure the occupied half-width on both sides of the midrib. Only the
+// outside span of a wing needs to cover transparent space. Keep the original
+// UV to world scale so cutting away empty corners never stretches the leaf.
+struct FrondProfile {
+    static constexpr unsigned samples = 48;
+    std::array<std::array<float,samples>,2> extent{};
 
-    const float px0 = static_cast<float>(tx * tile_w + guard_x) + 1.0F;
-    const float px1 = static_cast<float>((tx + 1U) * tile_w - guard_x) - 1.0F;
-    const float py0 = static_cast<float>(ty * tile_h + guard_y) + 1.0F;
-    const float py1 = static_cast<float>((ty + 1U) * tile_h - guard_y) - 1.0F;
+    void measure(const IconRgbaImage& image, unsigned tile, float cutoff) {
+        const auto uv = tile_uv_bounds(tile,image.width,true);
+        const float size = float(image.width);
+        const auto x0 = unsigned(uv.u0*size), x1 = unsigned(uv.u1*size);
+        const auto y0 = unsigned((1.F-uv.v_tip)*size), y1 = unsigned((1.F-uv.v_base)*size);
+        const auto threshold = to_unorm8(cutoff*.5F);
+        for (unsigned y = y0; y < y1; ++y) {
+            const float v = (float(y-y0)+.5F)/float(y1-y0)*2.F-1.F;
+            const float reach = std::min(1.F,std::abs(v)+.025F+4.F/float(y1-y0));
+            auto& bins = extent[v > 0.F ? 0 : 1];
+            for (unsigned x = x0; x < x1; ++x) {
+                if (image.pixels[(std::size_t(y)*image.width+x)*4+3] < threshold) continue;
+                auto& bin = bins[(x-x0)*samples/(x1-x0)];
+                bin = std::max(bin,reach);
+            }
+        }
+    }
 
-    return AtlasTileUv{
-        .u0 = px0 * inv_res,
-        .u1 = px1 * inv_res,
-        .v_base = 1.0F - (py1 * inv_res),
-        .v_tip = 1.0F - (py0 * inv_res),
-    };
-}
+    [[nodiscard]] float width(unsigned side, float begin, float end) const {
+        const auto lo = unsigned(std::clamp(begin,0.F,1.F)*samples);
+        const auto hi = std::min(samples,unsigned(std::clamp(end,0.F,1.F)*samples)+1U);
+        float r = .12F;
+        for (unsigned i = lo; i < hi; ++i) r = std::max(r,extent[side][i]);
+        return r;
+    }
+};
 
 // Split the photographed blade along its lateral veins. Each strip stays attached
 // to the rachis, while the free edges can twist away from their neighbours.
@@ -1205,8 +1371,8 @@ void append_divided_frond_wings(
     MeshAccumulator& mesh, const FoliageClusterSpec& spec, const AtlasTileUv& tile,
     const std::span<const glm::vec3> spine, const std::span<const glm::vec3> axes,
     const std::span<const glm::vec3> sides, const std::span<const glm::vec3> ups,
-    const float width, const std::uint32_t lod) {
-    const std::uint32_t bands = lod == 0U ? 20U : 10U;
+    const float width, const std::uint32_t lod, const FrondProfile& profile) {
+    const std::uint32_t bands = spec.procedural ? (lod == 0 ? 16U : 8U) : (lod == 0 ? 20U : 10U);
     const auto segments = static_cast<std::uint32_t>(spine.size() - 1U);
     for (std::uint32_t side = 0; side < 2U; ++side) {
         const float sign = side == 0U ? -1.0F : 1.0F;
@@ -1217,7 +1383,11 @@ void append_divided_frond_wings(
             const auto first = static_cast<std::uint32_t>(mesh.vertices.size());
             for (std::uint32_t edge = 0; edge < 2U; ++edge) {
                 const float boundary = static_cast<float>(band + edge) / static_cast<float>(bands);
-                for (const float lateral : {0.0F, 0.46F, 1.0F}) {
+                // Both neighbouring strips and their swept tips must fit.
+                const float step = 1.F / float(bands);
+                const float limit = spec.procedural ?
+                    profile.width(side,boundary-step,boundary+step+.085F) : 1.F;
+                for (const float lateral : {0.0F, 0.46F*limit, limit}) {
                     // UV and geometry share the same swept boundary at the base of each lobe.
                     const float along = boundary + 0.085F * lateral * std::sin(boundary * kPi);
                     const float q = std::clamp(along, 0.0F, 1.0F) * static_cast<float>(segments);
@@ -1257,7 +1427,7 @@ void append_palm_frond_geometry(
     MeshAccumulator& foliage_mesh,
     const FoliageClusterSpec& spec,
     const std::uint32_t lod,
-    const std::uint32_t atlas_resolution) {
+    const std::uint32_t atlas_resolution, const FrondProfile& profile) {
     const AtlasTileUv tile_uv = tile_uv_bounds(spec.tile_index, atlas_resolution, true);
 
     const glm::vec3 crown_up = safe_normalize(spec.up_hint, glm::vec3(0.0F, 1.0F, 0.0F));
@@ -1267,9 +1437,15 @@ void append_palm_frond_geometry(
 
     const float frond_len = spec.half_extent * 2.0F * spec.length_ratio;
     constexpr std::array<float, model_lod_count> width_scale{1.0F, 1.0F, 1.0F, 1.0F, 1.35F, 1.65F};
-    const float max_half_w = spec.half_extent * 0.42F * width_scale[lod];
+    constexpr std::array graph_width{1.F,1.035F,1.17F,1.36F,1.49F,1.59F};
+    // The split pinnae lose their individual twists at LOD2. Compensate for the
+    // narrower projection of a single sheet without extending the frond tips.
+    constexpr std::array divided_width{1.F,1.11F,1.48F,1.99F,2.10F,2.18F};
+    const auto& widths = !spec.procedural ? width_scale : spec.divided_frond ? divided_width : graph_width;
+    const float max_half_w = spec.half_extent * 0.42F * widths[lod];
     constexpr std::array<std::uint32_t, model_lod_count> segment_counts{11, 7, 5, 3, 2, 2};
-    const auto segs = segment_counts[lod];
+    constexpr std::array graph_segments{12U, 5U, 4U, 3U, 2U, 1U};
+    const auto segs = spec.procedural ? std::min(spec.ribbon_segs, graph_segments[lod]) : segment_counts[lod];
     const bool detailed_profile = (lod <= 1U);
 
     // Evaluate centerline curve: ballistic launch along launch_dir transitioning into gravity droop
@@ -1314,7 +1490,7 @@ void append_palm_frond_geometry(
 
     if (spec.divided_frond && detailed_profile) {
         append_divided_frond_wings(foliage_mesh, spec, tile_uv, spine_pts, spine_tan, side_dirs, up_dirs,
-                                  max_half_w, lod);
+                                  max_half_w, lod, profile);
     } else {
         // Articulated V-dihedral pinnate wing surface
         const std::uint32_t cross_pts = detailed_profile ? 5U : 3U;
@@ -1325,7 +1501,9 @@ void append_palm_frond_geometry(
             const float env = (t < 0.08F)
                 ? (0.14F + 0.86F * (t / 0.08F))
                 : std::max(0.06F, std::sin(std::pow((t - 0.04F) / 0.96F, 0.82F) * kPi));
-            const float w = spec.divided_frond ? max_half_w : max_half_w * env;
+            // With a single segment both samples would land on the narrow
+            // endpoints. Let the cutout texture carry the silhouette here.
+            const float w = spec.divided_frond || segs == 1 ? max_half_w : max_half_w * env;
             const float mid_lift = w * (spec.is_dry_skirt ? 0.08F : 0.22F) * (1.0F - 0.35F * t);
             const float edge_drop = w * (spec.is_dry_skirt ? 0.26F : 0.14F) * (0.25F + 0.75F * t);
 
@@ -1333,16 +1511,27 @@ void append_palm_frond_geometry(
             const glm::vec3 s_dir = side_dirs[i];
             const glm::vec3 u_dir = up_dirs[i];
             const glm::vec3 tang_along = spine_tan[i];
+            const float step = 1.F / float(segs);
+            const float left = spec.procedural ? profile.width(0,t-step,t+step) : 1.F;
+            const float right = spec.procedural ? profile.width(1,t-step,t+step) : 1.F;
+            // A full wing keeps the original v1 operation order and exact UV
+            // endpoints. Cut away empty margins without stretching the veins.
+            const auto wing = [&](float offset, float lift, float width) {
+                return c_pos + s_dir * (offset * width) + u_dir * (lift * width);
+            };
+            const auto left_uv = glm::mix(.50F,.02F,left);
+            const auto right_uv = glm::mix(.50F,.98F,right);
 
             if (detailed_profile) {
                 const std::array<glm::vec3, 5U> pts{
-                    c_pos - s_dir * w + u_dir * (mid_lift - edge_drop),
-                    c_pos - s_dir * (w * 0.45F) + u_dir * mid_lift,
+                    wing(-w, mid_lift - edge_drop, left),
+                    wing(-w * .45F, mid_lift, left),
                     c_pos,
-                    c_pos + s_dir * (w * 0.45F) + u_dir * mid_lift,
-                    c_pos + s_dir * w + u_dir * (mid_lift - edge_drop),
+                    wing(w * .45F, mid_lift, right),
+                    wing(w, mid_lift - edge_drop, right),
                 };
-                const std::array<float, 5U> slat{0.02F, 0.27F, 0.50F, 0.73F, 0.98F};
+                const std::array<float, 5U> slat{left_uv, glm::mix(.50F,.27F,left), .50F,
+                                                 glm::mix(.50F,.73F,right), right_uv};
                 const std::array<glm::vec3, 5U> n_local{
                     safe_normalize(u_dir - s_dir * 0.42F, u_dir),
                     safe_normalize(u_dir - s_dir * 0.16F, u_dir),
@@ -1360,11 +1549,11 @@ void append_palm_frond_geometry(
                 }
             } else {
                 const std::array<glm::vec3, 3U> pts{
-                    c_pos - s_dir * w + u_dir * (mid_lift - edge_drop),
+                    wing(-w, mid_lift - edge_drop, left),
                     c_pos,
-                    c_pos + s_dir * w + u_dir * (mid_lift - edge_drop),
+                    wing(w, mid_lift - edge_drop, right),
                 };
-                const std::array<float, 3U> slat{0.02F, 0.50F, 0.98F};
+                const std::array<float, 3U> slat{left_uv,.50F,right_uv};
                 const std::array<glm::vec3, 3U> n_local{
                     safe_normalize(u_dir - s_dir * 0.30F, u_dir),
                     u_dir,
@@ -1391,8 +1580,9 @@ void append_palm_frond_geometry(
         }
     }
 
-    // Solid 3D tapered rachis keel underneath centerline on LOD0..LOD1 so profiles have real thickness
-    if (lod <= 1U) {
+    // A 3D keel gives the rachis thickness up close. From LOD1 the
+    // midrib on the cutout already covers its subpixel width.
+    if (lod == 0 || (lod == 1 && !spec.procedural)) {
         const std::uint32_t keel_base = static_cast<std::uint32_t>(foliage_mesh.vertices.size());
         for (std::uint32_t i = 0U; i <= segs; ++i) {
             const float t = static_cast<float>(i) / static_cast<float>(segs);
@@ -1419,7 +1609,8 @@ void append_palm_frond_geometry(
     }
 
     // 3D breakout hero pinnae plumes lifting/drooping off the main wing plane on LOD0..LOD1
-    const std::uint32_t breakout_count = spec.divided_frond ? 0U : (lod == 0U) ? 6U : ((lod == 1U) ? 2U : 0U);
+    const auto breakout_count = spec.divided_frond ? 0U :
+        (lod == 0U) ? (spec.procedural ? std::min(3U, segs) : 6U) : ((lod == 1U) ? (spec.procedural ? 1U : 2U) : 0U);
     for (std::uint32_t b = 0U; b < breakout_count; ++b) {
         const float bt0 = 0.20F + 0.54F * (static_cast<float>(b) / static_cast<float>(breakout_count));
         const float bt1 = std::min(0.95F, bt0 + 0.19F);
@@ -1461,14 +1652,119 @@ void append_palm_frond_geometry(
     }
 }
 
+// A pair of pole fans and wrapped rings. The last vertex of each ring only
+// splits UVs. Zero-radius rings at either pole would produce collapsed faces.
+void append_fruit_geometry(MeshAccumulator& mesh, const FoliageClusterSpec& c,
+                           const AtlasTileUv& uv, unsigned lod) {
+    const auto axis = c.forward_dir;
+    const auto hint = std::abs(axis.x) < .9F ? glm::vec3(1,0,0) : glm::vec3(0,0,1);
+    const auto x = glm::normalize(glm::cross(hint,axis));
+    const auto z = glm::cross(axis,x);
+    const auto form = c.source.form();
+    const float length = 2.F * c.half_extent * c.length_ratio;
+    const auto rings = std::max(2U, c.card_rows >> lod);
+    const auto sides = std::max(3U, c.card_cols >> lod);
+    const auto shape = [&](float a) {
+        const float s = std::max(std::sin(a),0.F);
+        switch (form) {
+        case FruitForm::coconut: return s * (1.F + .21F * std::cos(a));
+        case FruitForm::cone: return s * (1.F + .48F * std::cos(a));
+        case FruitForm::catkin: return std::sqrt(s);
+        default: return s;
+        }
+    };
+    const auto add = [&](glm::vec3 p, glm::vec3 normal, glm::vec3 tangent, float u, float t) {
+        return mesh.add_vertex(p,normal,{glm::mix(uv.u0,uv.u1,u),glm::mix(uv.v_base,uv.v_tip,t)},
+                               compute_tangent_from_normal(normal,tangent));
+    };
+    const auto lo = add(c.center, -axis, x, .5F, 0.F);
+    const auto hi = add(c.center + axis*length, axis, x, .5F, 1.F);
+    for (unsigned i = 1; i < rings; ++i) {
+        const float a = kPi * float(i) / float(rings);
+        const float t = .5F - .5F*std::cos(a);
+        const float slope = (shape(a+.005F) - shape(a-.005F)) * c.half_extent /
+                            (.005F*length*std::sin(a));
+        const auto first = static_cast<unsigned>(mesh.vertices.size());
+        for (unsigned j = 0; j <= sides; ++j) {
+            const float u = float(j)/float(sides);
+            const float angle = (j == sides ? 0.F : kTwoPi*u) + c.roll_angle;
+            const auto radial = x*std::cos(angle) + z*std::sin(angle);
+            const float ridge = form == FruitForm::coconut ? 1.F+.078F*std::cos(3.F*angle) : 1.F;
+            const auto normal = safe_normalize(radial-axis*slope,radial);
+            add(c.center + axis*(length*t) + radial*(shape(a)*c.half_extent*ridge),
+                normal,glm::cross(axis,radial),u,t);
+            if (!j) continue;
+            const auto b = first+j;
+            if (i == 1) mesh.add_triangle_ccw(lo,b,b-1);
+            else {
+                const auto prev = b - sides - 1;
+                mesh.add_triangle_ccw(prev-1,prev,b);
+                mesh.add_triangle_ccw(prev-1,b,b-1);
+            }
+            if (i + 1 == rings) mesh.add_triangle_ccw(b-1,b,hi);
+        }
+    }
+}
+
+// The stalk and the velvet head occupy different bands of one atlas tile.
+// Wrapping the surface keeps the spike visible edge-on without another draw.
+void append_cattail(MeshAccumulator& mesh, const FoliageClusterSpec& c, const AtlasTileUv& uv,
+                    std::span<const glm::vec3> path, unsigned lod) {
+    const auto segments = unsigned(path.size()-1);
+    const auto sides = std::max(3U,c.card_cols >> lod);
+    const auto neck = .765F + .052F*std::sin(c.roll_angle*4.F);
+    const auto width = c.half_extent * .245F * c.source.scale;
+    const auto point = [&](float t) {
+        const float scaled = t*float(segments);
+        const auto i = std::min(unsigned(scaled),segments-1);
+        return glm::mix(path[i],path[i+1],scaled-float(i));
+    };
+    const auto axis = safe_normalize(path.back()-point(neck),c.forward_dir);
+    const auto hint = std::abs(axis.x) < .9F ? glm::vec3(1,0,0) : glm::vec3(0,0,1);
+    const auto x = glm::normalize(glm::cross(hint,axis)), z = glm::cross(axis,x);
+    const auto add = [&](glm::vec3 p, glm::vec3 normal, glm::vec3 tangent, float u, float t) {
+        return mesh.add_vertex(p,normal,{glm::mix(uv.u0,uv.u1,u),glm::mix(uv.v_base,uv.v_tip,t)},
+                               compute_tangent_from_normal(normal,tangent));
+    };
+    const auto ring = [&](float t, float r, float v, float slope) {
+        const auto center = point(t);
+        const auto first = unsigned(mesh.vertices.size());
+        for (unsigned j=0; j<=sides; ++j) {
+            const float u = float(j)/float(sides);
+            const float a = j == sides ? 0.F : kTwoPi*u;
+            const auto radial = x*std::cos(a)+z*std::sin(a);
+            add(center+r*radial,glm::normalize(radial+axis*slope),glm::cross(axis,radial),u,v);
+            if (!j || t == 0.F) continue;
+            const auto b = first+j, a0 = b-sides-2U;
+            mesh.add_triangle_ccw(a0,a0+1,b);
+            mesh.add_triangle_ccw(a0,b,b-1);
+        }
+    };
+    for (unsigned k=0; k<=segments; ++k) {
+        const float t = float(k)/float(segments);
+        ring(neck*t,c.half_extent*(.102F-.057F*t),t*.49F,0);
+    }
+    ring(neck+.008F,width*.94F,.547F,-.39F);
+    ring(.989F,width,.947F,.27F);
+    ring(.998F,width*.68F,.981F,1.16F);
+    const auto tip = add(path.back(),axis,x,.5F,1);
+    for (unsigned j=0; j<sides; ++j) mesh.add_triangle_ccw(tip-sides-1+j,tip-sides+j,tip);
+}
+
 void append_foliage_cluster_geometry(
     MeshAccumulator& foliage_mesh,
     const FoliageClusterSpec& spec,
     const std::uint32_t lod,
     const std::uint32_t atlas_resolution,
-    const float lod_size_boost) {
+    const float lod_size_boost,
+    bool palm_atlas, const std::array<FrondProfile,8>& wings,
+    const std::array<SprigProfile,16>& profiles) {
+    if (spec.source.is_fruit()) {
+        append_fruit_geometry(foliage_mesh,spec,tile_uv_bounds(spec.tile_index,atlas_resolution,palm_atlas),lod);
+        return;
+    }
     if (spec.is_palm_frond) {
-        append_palm_frond_geometry(foliage_mesh, spec, lod, atlas_resolution);
+        append_palm_frond_geometry(foliage_mesh, spec, lod, atlas_resolution, wings.at(spec.tile_index));
         return;
     }
 
@@ -1479,16 +1775,50 @@ void append_foliage_cluster_geometry(
     if (spec.is_ribbon_frond) {
         const float len = spec.half_extent * 2.0F * spec.length_ratio * (1.0F + 0.05F * static_cast<float>(lod));
         const float hw = spec.half_extent * lod_size_boost;
-        const std::uint32_t segs = std::max(1U, spec.ribbon_segs);
+        const std::uint32_t segs = std::clamp(spec.ribbon_segs,1U,unsigned(max_axis_samples-1));
         glm::vec3 horiz = safe_normalize(glm::vec3(fwd.x, 0.0F, fwd.z), glm::vec3(1.0F, 0.0F, 0.0F));
         glm::vec3 side = safe_normalize(glm::cross(horiz, glm::vec3(0.0F, 1.0F, 0.0F)), glm::vec3(0.0F, 0.0F, 1.0F));
         const float ct = std::cos(spec.roll_angle);
         const float st = std::sin(spec.roll_angle);
         const glm::vec3 rolled_side = safe_normalize(side * ct + glm::vec3(0.0F, 1.0F, 0.0F) * st, side);
 
-        std::vector<glm::vec3> pts(static_cast<std::size_t>(segs) + 1U);
-        std::vector<glm::vec3> sides(static_cast<std::size_t>(segs) + 1U);
-        std::vector<float> hws(static_cast<std::size_t>(segs) + 1U);
+        std::array<glm::vec3,max_axis_samples> pts, sides;
+        std::array<float,max_axis_samples> hws;
+        if (spec.is_sedge) {
+            // Integrate the tangent instead of clipping a parabola at soil
+            // level. The sheath is upright, the unsupported tip bends most.
+            // A single strip spends its triangles along the arc. Texture
+            // slopes and interpolated edge normals supply the cross fold.
+            const bool rooted = spec.center.y <= .0001F;
+            const float arch = spec.arch_camber * kPi / len;
+            const float pitch = std::asin(glm::clamp(fwd.y,-1.F,1.F));
+            const float start = std::clamp(pitch + arch, rooted ? .41F : -1.5F, 1.6F);
+            const float end = std::clamp(pitch - arch - 2.F*spec.gravity_droop,
+                                         rooted ? -.61F*start : -1.55F, 1.56F);
+            const auto tangent = [&](float t) {
+                const float angle = glm::mix(start,end,t*(.74F+.26F*t));
+                return safe_normalize(horiz*std::cos(angle) + glm::vec3(0,std::sin(angle),0) +
+                                      side*(spec.side_curve*2.F*t),fwd);
+            };
+            const float step = 1.F / float(segs);
+            pts[0] = spec.center;
+            if (rooted) pts[0].y -= .026F*len;
+            for (unsigned i=0; i<=segs; ++i) {
+                const float t = float(i)*step;
+                if (i) pts[i] = pts[i-1] + tangent(t-.5F*step)*(len*step);
+                const float twist = spec.roll_angle*(rooted ? .29F+.71F*t : 1.F) + .6F*spec.tip_twist*t*t;
+                sides[i] = side*std::cos(twist) + glm::cross(tangent(t),side)*std::sin(twist);
+                hws[i] = hw*(1.F-.18F*t*t);
+            }
+            if (spec.source.style == cattail_style) {
+                append_cattail(foliage_mesh,spec,tile_uv,std::span(pts).first(segs+1U),lod);
+                return;
+            }
+            foliage_mesh.append_curved_ribbon(std::span(pts).first(segs+1U),
+                std::span(sides).first(segs+1U),std::span(hws).first(segs+1U),
+                0.F,spec.lobe_center,spec.spherize_weight,1U,tile_uv,true);
+            return;
+        }
         for (std::uint32_t i = 0U; i <= segs; ++i) {
             const float t = static_cast<float>(i) / static_cast<float>(segs);
             const float arch = spec.arch_camber * std::sin(t * kPi);
@@ -1504,9 +1834,9 @@ void append_foliage_cluster_geometry(
             hws[i] = hw * (1.0F - 0.12F * t * t);
         }
         foliage_mesh.append_curved_ribbon(
-            pts,
-            sides,
-            hws,
+            std::span(pts).first(segs+1U),
+            std::span(sides).first(segs+1U),
+            std::span(hws).first(segs+1U),
             spec.lateral_cup,
             spec.lobe_center,
             spec.spherize_weight,
@@ -1528,8 +1858,9 @@ void append_foliage_cluster_geometry(
 
     const float hw = spec.half_extent * lod_size_boost;
     const float length = spec.half_extent * 2.0F * spec.length_ratio * lod_size_boost;
-    const std::uint32_t cols = (lod == 0U) ? std::max(1U, spec.card_cols) : ((lod == 1U) ? 2U : 1U);
-    const std::uint32_t rows = (lod == 0U) ? std::max(1U, spec.card_rows) : ((lod <= 2U) ? 2U : 1U);
+    const std::uint32_t cols = (lod == 0U) ? std::max(1U, spec.card_cols) : ((lod == 1U && !spec.procedural) ? 2U : 1U);
+    const unsigned rows = lod == 0 ? std::max(1U,spec.card_rows) :
+        spec.procedural ? (lod == 1 ? std::min(2U,spec.card_rows) : 1U) : lod <= 2 ? 2U : 1U;
 
     foliage_mesh.append_draped_sprig_card(
         spec.center,
@@ -1544,72 +1875,9 @@ void append_foliage_cluster_geometry(
         spec.spherize_weight,
         cols,
         rows,
-        tile_uv);
-}
-
-void dilate_tile_alpha_bleed(
-    std::vector<std::uint8_t>& tile_albedo,
-    std::vector<std::uint8_t>& tile_normal,
-    const std::uint32_t tile_w,
-    const std::uint32_t tile_h) {
-    const std::size_t pixel_count = static_cast<std::size_t>(tile_w) * tile_h;
-    std::vector<std::uint8_t> tmp_albedo(pixel_count * 4U);
-    std::vector<std::uint8_t> tmp_normal(pixel_count * 4U);
-    std::vector<std::uint8_t> filled(pixel_count, 0U);
-    for (std::size_t i = 0U; i < pixel_count; ++i) {
-        filled[i] = (tile_albedo[i * 4U + 3U] > 0U) ? 1U : 0U;
-    }
-    std::vector<std::uint8_t> next_filled = filled;
-
-    constexpr int kPasses = 5;
-    for (int pass = 0; pass < kPasses; ++pass) {
-        tmp_albedo = tile_albedo;
-        tmp_normal = tile_normal;
-        next_filled = filled;
-        for (std::int32_t y = 1; y + 1 < static_cast<std::int32_t>(tile_h); ++y) {
-            for (std::int32_t x = 1; x + 1 < static_cast<std::int32_t>(tile_w); ++x) {
-                const std::size_t p = static_cast<std::size_t>(y) * tile_w + static_cast<std::size_t>(x);
-                if (filled[p] != 0U) {
-                    continue;
-                }
-                std::uint32_t sr = 0U, sg = 0U, sb = 0U;
-                std::uint32_t nr = 0U, ng = 0U, nb = 0U;
-                std::uint32_t hits = 0U;
-                for (std::int32_t dy = -1; dy <= 1; ++dy) {
-                    const std::size_t row = static_cast<std::size_t>(y + dy) * tile_w;
-                    for (std::int32_t dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0) {
-                            continue;
-                        }
-                        const std::size_t np = row + static_cast<std::size_t>(x + dx);
-                        if (filled[np] != 0U) {
-                            const std::size_t nidx = np * 4U;
-                            sr += tile_albedo[nidx + 0U];
-                            sg += tile_albedo[nidx + 1U];
-                            sb += tile_albedo[nidx + 2U];
-                            nr += tile_normal[nidx + 0U];
-                            ng += tile_normal[nidx + 1U];
-                            nb += tile_normal[nidx + 2U];
-                            ++hits;
-                        }
-                    }
-                }
-                if (hits > 0U) {
-                    const std::size_t idx = p * 4U;
-                    tmp_albedo[idx + 0U] = static_cast<std::uint8_t>(sr / hits);
-                    tmp_albedo[idx + 1U] = static_cast<std::uint8_t>(sg / hits);
-                    tmp_albedo[idx + 2U] = static_cast<std::uint8_t>(sb / hits);
-                    tmp_normal[idx + 0U] = static_cast<std::uint8_t>(nr / hits);
-                    tmp_normal[idx + 1U] = static_cast<std::uint8_t>(ng / hits);
-                    tmp_normal[idx + 2U] = static_cast<std::uint8_t>(nb / hits);
-                    next_filled[p] = 1U;
-                }
-            }
-        }
-        tile_albedo.swap(tmp_albedo);
-        tile_normal.swap(tmp_normal);
-        filled.swap(next_filled);
-    }
+        tile_uv,
+        spec.procedural,
+        profiles.at(spec.tile_index).strip(rows));
 }
 
 struct TileCanvas final {
@@ -1620,6 +1888,9 @@ struct TileCanvas final {
     std::vector<float> ao{};
     std::vector<float> rough{};
     std::vector<glm::vec3> color{};
+    // A leaf has its own curved surface. Differentiating the whole stack of
+    // overlapping blades would instead bevel every alpha edge and junction.
+    std::vector<glm::vec2> leaf_slope{};
 
     void reset(const std::uint32_t width, const std::uint32_t height_px) {
         w = width;
@@ -1630,6 +1901,7 @@ struct TileCanvas final {
         ao.assign(n, 1.0F);
         rough.assign(n, 0.62F);
         color.assign(n, glm::vec3(0.0F));
+        leaf_slope.clear();
     }
 
     void stamp_pixel(
@@ -1679,7 +1951,8 @@ void draw_capsule_segment_on_tile(
     const glm::vec3 col1,
     const float base_height,
     const float pixel_rough,
-    const float pixel_ao) {
+    const float pixel_ao,
+    const glm::vec2 needle_tilt = glm::vec2(0)) {
     const float fw = static_cast<float>(canvas.w);
     const float fh = static_cast<float>(canvas.h);
     const float max_r = std::max(r0, r1) + 2.5F / std::min(fw, fh);
@@ -1694,6 +1967,8 @@ void draw_capsule_segment_on_tile(
     const glm::vec2 ab = p1 - p0;
     const float ab_len_sq = std::max(1.0e-8F, glm::dot(ab, ab));
     const float aa_px = 1.4F / std::min(fw, fh);
+    const bool needle = !canvas.leaf_slope.empty() && needle_tilt != glm::vec2(0);
+    const auto across = needle ? glm::vec2(ab.y,-ab.x)/std::sqrt(ab_len_sq) : glm::vec2(0);
 
     for (std::int32_t py = ymin; py <= ymax; ++py) {
         const float vy = 1.0F - (static_cast<float>(py) + 0.5F) / fh;
@@ -1707,9 +1982,18 @@ void draw_capsule_segment_on_tile(
             if (d > r + aa_px) {
                 continue;
             }
-            const float cov = std::clamp((r + aa_px - d) / (aa_px * 1.4F), 0.0F, 1.0F);
+            const float cov = needle ? std::clamp(.5F+(r-d)*fw,0.F,1.F) :
+                std::clamp((r + aa_px - d) / (aa_px * 1.4F), 0.0F, 1.0F);
             const float cyl = std::sqrt(std::max(0.0F, 1.0F - std::min(1.0F, (d / std::max(1.0e-4F, r)) * (d / std::max(1.0e-4F, r)))));
-            const glm::vec3 c = glm::mix(col0, col1, t) * (0.76F + 0.34F * cyl);
+            glm::vec3 c = glm::mix(col0, col1, t) * (0.76F + 0.34F * cyl);
+            if (needle) {
+                const auto p = std::size_t(py)*canvas.w+unsigned(px);
+                const float edge = glm::dot(dvec,across)/std::max(.65F/fw,r);
+                const auto slope = needle_tilt + across*(edge*.74F);
+                canvas.leaf_slope[p] = glm::mix(canvas.leaf_slope[p],slope,
+                    canvas.alpha[p] <= .05F ? 1.F : cov);
+                c *= .96F + .123F*edge;
+            }
             canvas.stamp_pixel(
                 static_cast<std::uint32_t>(px),
                 static_cast<std::uint32_t>(py),
@@ -1739,7 +2023,10 @@ void draw_botanical_leaf_on_tile(
     const glm::vec3 tip_col,
     const glm::vec3 vein_col,
     const float dryness,
-    const float seed_jitter) {
+    const float seed_jitter,
+    const LeafSource* source = nullptr) {
+    const bool grown = source != nullptr;
+    const auto* outline = source && source->style == custom_leaf_style ? &source->outline : nullptr;
     const float fw = static_cast<float>(canvas.w);
     const float fh = static_cast<float>(canvas.h);
     const glm::vec2 dir(std::sin(angle_rad), std::cos(angle_rad));
@@ -1763,7 +2050,17 @@ void draw_botanical_leaf_on_tile(
         return;
     }
 
-    const float aa_px = 1.6F / std::max(24.0F, fw * std::max(0.05F, half_width));
+    const float aa_px = grown ? std::min(.26F,.72F / std::max(1.F,fw * half_width)) :
+        1.6F / std::max(24.0F, fw * std::max(0.05F, half_width));
+    const unsigned tissue_seed = grown ? unsigned(seed_jitter*65535.F) : 0U;
+    const float phase = seed_jitter * (2.F * kPi);
+    const float roll = grown ? .57F*std::sin(phase) : 0.F;
+    const float tilt = grown ? .49F*std::cos(phase*3.F) : 0.F;
+    const float fold = grown ? .26F+.135F*std::cos(phase*5.F) : 0.F;
+    const float asymmetry = grown ? std::sin(phase*3.F) : 0.F;
+    const float shoulder = .716F+.097F*asymmetry;
+    const bool narrow = half_width < .21F*length;
+    const auto& tissue_map = load_botanical_texture_library().foliages[6];
 
     for (std::int32_t py = ymin; py <= ymax; ++py) {
         const float vy = 1.0F - (static_cast<float>(py) + 0.5F) / fh;
@@ -1774,14 +2071,45 @@ void draw_botanical_leaf_on_tile(
             if (ly < -0.04F || ly > 1.03F) {
                 continue;
             }
-            const float curve_offset = 0.06F * std::sin(ly * kPi + seed_jitter * 2.0F);
+            const float curve_offset = grown ? .204F*std::sin(phase*2.F)*std::sin(ly*kPi) :
+                0.06F * std::sin(ly * kPi + seed_jitter * 2.0F);
             const float lx = (glm::dot(d, right) / std::max(0.015F, half_width)) - curve_offset;
 
             float sd = 1.0F; // <= 0 means inside leaf
             float vein_mask = 0.0F;
             float pillow = 0.0F;
 
-            if (species == BotanicalSpecies::sugar_maple) {
+            if (outline) {
+                if (ly <= 0.F || ly >= 1.F) continue;
+                const float side = lx < 0.F ? -1.F : 1.F;
+                const float width = outline->half_width(ly,side);
+                const float x = std::abs(lx);
+                sd = x-width;
+                const float fraction = x / std::max(.035F,width);
+                const float vein = ly*float(outline->vein_pairs)+.044F*side-.46F*fraction;
+                const float rib = std::exp(-std::abs(vein-std::round(vein))*19.F);
+                vein_mask = std::max(std::exp(-x*29.F), .7F*rib*std::max(0.F,1.F-.62F*fraction));
+                pillow = std::max(0.F, 1.F-fraction*fraction);
+            } else if (grown && species == BotanicalSpecies::sugar_maple) {
+                // A palmate blade has radiating ribs, with the longest
+                // directed towards the apex and a notch at the petiole.
+                const glm::vec2 p(lx * .46F, ly - .235F);
+                const float a = std::atan2(std::abs(p.x), p.y);
+                float radius = .18F;
+                for (const auto rib : {glm::vec2(0,.75F),glm::vec2(.89F,.585F),glm::vec2(1.78F,.38F)}) {
+                    const float da = std::abs(a - rib.x);
+                    const float spike = std::max(0.F, 1.F - da * 2.04F);
+                    radius = std::max(radius, glm::mix(.23F, rib.y, spike * (.77F + .23F * spike)));
+                    const glm::vec2 v(std::sin(rib.x), std::cos(rib.x));
+                    const glm::vec2 q(std::abs(p.x),p.y);
+                    const float projected = std::clamp(glm::dot(v,q),0.F,rib.y);
+                    vein_mask = std::max(vein_mask, std::exp(-glm::length(q - v*projected) * 115.F) * (1.F-projected));
+                }
+                radius *= (1.F + .065F * std::sin(31.F*a + seed_jitter) + .025F * std::sin(67.F*a));
+                radius *= 1.F - .44F * glm::smoothstep(2.24F,3.13F,a);
+                sd = 2.F * (glm::length(p) - radius);
+                pillow = std::clamp(-sd * 3.F,0.F,1.F);
+            } else if (species == BotanicalSpecies::sugar_maple) {
                 // 5-lobed palmate maple outline anchored at sinus origin (0, 0.22)
                 const float mx = lx * 0.92F;
                 const float my = (ly - 0.24F) * 1.15F;
@@ -1805,6 +2133,30 @@ void draw_botanical_leaf_on_tile(
                     }
                     pillow = std::clamp(1.0F - (r / std::max(0.15F, r_max)), 0.0F, 1.0F);
                 }
+            } else if (grown && species == BotanicalSpecies::ancient_oak) {
+                if (ly <= 0.F || ly >= 1.F) continue;
+                const float side = lx < 0.F ? -1.F : 1.F;
+                const float rib = ly*(5.15F+.22F*seed_jitter) - .51F*std::abs(lx)
+                                + side*(.12F+.065F*std::sin(phase));
+                const float bulge = std::pow(std::max(0.F,.5F+.5F*std::cos(2.F*kPi*rib)),.32F);
+                const float width = std::pow(std::max(0.F,std::sin(kPi*ly)),.44F) *
+                    (.71F + .47F*ly)*(.55F+.45F*bulge);
+                sd = std::abs(lx)-width;
+            } else if (grown && species == BotanicalSpecies::silver_birch) {
+                if (ly <= 0.F || ly >= 1.F) continue;
+                // The two ranks of teeth follow the secondaries. Round the
+                // shoulders, then draw the point out beyond the last pair.
+                const float side = lx < 0.F ? -1.F : 1.F;
+                const float rib = ly*(11.F+2.F*asymmetry) + side*.16F + .16F*std::sin(ly*11.F+phase);
+                const float tooth = rib - std::floor(rib);
+                const float teeth = std::min(tooth*1.21F,(1.F-tooth)*5.85F) +
+                                    .23F*std::cos(6.F*kPi*tooth);
+                const float dome = std::max(0.F,std::sin(kPi*std::pow(ly,narrow ? .91F : shoulder)));
+                const float edge = .044F*std::sin(ly*16.F+phase*2.F+side) +
+                    .047F*side*std::sin(phase)+.020F*std::sin(ly*48.F+side*phase);
+                const float width = std::pow(dome,.53F+.42F*ly)*(.933F+edge+(narrow ? .016F : .113F)*teeth)
+                    * (1.F-.20F*glm::smoothstep(.62F,.91F,ly));
+                sd = std::abs(lx)-width;
             } else if (species == BotanicalSpecies::ancient_oak) {
                 // Obovate wavy-lobed oak silhouette: 4 rounded lobes per side
                 const float t = std::clamp(ly, 0.0F, 1.0F);
@@ -1847,6 +2199,59 @@ void draw_botanical_leaf_on_tile(
             if (sd > aa_px) {
                 continue;
             }
+            if (grown) {
+                const float cov = glm::smoothstep(-aa_px,aa_px,-sd);
+                const float x = std::abs(lx), t = std::clamp(ly,0.F,1.F);
+                const float across = std::min(1.F,x/std::max(.06F,x-sd));
+                const float side = lx/std::max(.046F,x);
+                const bool palmate = species == BotanicalSpecies::sugar_maple && !outline;
+                const float pairs = outline ? float(outline->vein_pairs) :
+                                    species == BotanicalSpecies::ancient_oak ? 5.25F : 7.3F;
+                const float rank = t*pairs - x*(.79F+.76F*t+.53F*x) +
+                                   side*(.078F+.12F*std::sin(phase)) + .113F*std::sin(12.F*t+phase);
+                const float distance = std::abs(rank-std::round(rank));
+                const float lateral = std::exp(-distance*distance*169.F) * (1.F-t*.39F) * (1.F-.46F*across);
+                const float mid = std::exp(-x*(24.F+31.F*t));
+                const float fork = x*11.F+rank*.55F+distance*.87F;
+                const float tertiary = std::exp(-std::abs(fork-std::round(fork))*13.F)*distance;
+                const float ribs = palmate ? std::max(vein_mask,.21F*lateral) :
+                    std::max(mid*(1.F-.53F*t),.69F*lateral+.27F*tertiary);
+                const float fluting = std::sin(rank*(2.F*kPi));
+                const float rim = std::exp(-std::abs(sd)*32.F);
+                const float grain = hash2d_01(px,py,tissue_seed)-.5F;
+                const float mottling = smooth_value_noise_periodic(ux,vy,43,47,tissue_seed)-.5F;
+                const float pores = smooth_value_noise_periodic(ux,vy,113,109,tissue_seed+107U)-.5F;
+                const float age = glm::smoothstep(.25F,.49F,pores+.46F*mottling+.105F*across+.08F*asymmetry
+                    + .56F*(source->weathering-.25F)) * std::min(1.F,source->weathering*4.F);
+                // Reuse only the fine tissue from the studio's broad blade.
+                // Follow each new midrib, leaving the edge, lobes, branching,
+                // season and colour under the generator's control.
+                const float v = .709F-.588F*t+.052F*asymmetry;
+                const float u = .503F+side*(.014F+std::min(.284F,.58F*v)*across*.93F);
+                const auto sample = sample_photo_rgba(tissue_map,u,v,false);
+                const float tissue = sample.a > .98F ? std::clamp((sample.g-.405F)*2.27F,-.33F,.41F) : 0.F;
+                auto color = glm::mix(blade_col,tip_col,.15F+.78F*t);
+                const float ridge = std::cos(2.F*kPi*rank);
+                color *= .984F+.123F*side*std::sin(phase)+.067F*across-.045F*ridge
+                    + .214F*mottling+.134F*pores+.14F*grain+.86F*tissue;
+                color = glm::mix(color,vein_col,std::min(1.F,ribs*source->vein_contrast));
+                color += glm::vec3(.089F,.071F,.036F)*rim;
+                color = glm::mix(color,glm::vec3(.48F,.302F,.103F),
+                    std::min(1.F,(.45F+.71F*dryness)*age + dryness*glm::smoothstep(.75F,1.F,across)));
+                const auto idx = std::size_t(py)*canvas.w+unsigned(px);
+                const float roll_x = roll + source->leaf_curl*(side*(fold-.47F*across*across) +
+                                     .16F*fluting*side) + .14F*mottling+.068F*grain;
+                const float roll_y = tilt + source->leaf_curl*(.85F*(t-.44F) - .17F*fluting +
+                                     .33F*lx*std::sin(phase*4.F)) + .145F*pores;
+                const auto slope = right*roll_x+dir*roll_y;
+                canvas.leaf_slope[idx] = glm::mix(canvas.leaf_slope[idx],slope,
+                    canvas.alpha[idx] <= .05F ? 1.F : cov);
+                const float occlusion = .71F+.25F*glm::smoothstep(0.F,.66F,t)+.037F*across;
+                canvas.stamp_pixel(unsigned(px),unsigned(py),cov,z_layer+.18F*(1.F-across)+.06F*ribs,
+                    color,.38F+.098F*ribs+.22F*dryness+.11F*mottling+.066F*pores-.23F*tissue,
+                    occlusion,true);
+                continue;
+            }
             const float cov = std::clamp((aa_px - sd) / (aa_px * 1.5F), 0.0F, 1.0F);
             const float t_clamp = std::clamp(ly, 0.0F, 1.0F);
             const float edge_01 = std::clamp(-sd * 3.5F, 0.0F, 1.0F);
@@ -1871,6 +2276,326 @@ void draw_botanical_leaf_on_tile(
                 leaf_ao,
                 true);
         }
+    }
+}
+
+// Build an asymmetric, five-petalled cup and a ring of fine stamens. Each
+// flower keeps its own tangent-space tilt even when drawn on the same twig.
+void draw_cherry_bloom(TileCanvas& tile, unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+                       glm::vec2 center, float radius, glm::vec3 color, Pcg32& rng) {
+    const float azimuth = rng.range(-kPi,kPi);
+    const float stretch = rng.range(.53F,1.F);
+    const auto x_axis = glm::vec2(std::cos(azimuth),std::sin(azimuth));
+    const auto y_axis = glm::vec2(-x_axis.y,x_axis.x);
+    const auto tilt = y_axis*((1.F-stretch)*2.1F);
+    const auto throat = color*glm::vec3(.93F,.38F,.44F);
+    const auto rim = glm::mix(color,glm::vec3(1.F,.985F,.886F),rng.range(.21F,.89F));
+    const float phase = rng.range(-.7F,.7F);
+    const float width = float(tile.w), height = float(tile.h);
+    const float reach = radius*1.17F+1.F/width;
+    const auto left = std::max(int(x0),int((center.x-reach)*width));
+    const auto right = std::min(int(x1),int((center.x+reach)*width));
+    const auto top = std::max(int(y0),int((1.F-center.y-reach)*height));
+    const auto bottom = std::min(int(y1),int((1.F-center.y+reach)*height));
+    for (int y = top; y <= bottom; ++y) for (int x = left; x <= right; ++x) {
+        const glm::vec2 offset = (glm::vec2((float(x)+.5F)/width,1.F-(float(y)+.5F)/height)-center)/radius;
+        const glm::vec2 uv(glm::dot(offset,x_axis),glm::dot(offset,y_axis)/stretch);
+        const float r = glm::length(uv);
+        if (r > 1.16F) continue;
+        const float a = std::atan2(uv.y,uv.x)+phase;
+        const float lobe = std::cos(a*5.F);
+        const float notch = .088F*glm::smoothstep(.86F,1.F,lobe);
+        const float flow = .044F*std::cos(a*3.F)+.036F*std::sin(a*7.F)+.027F*std::cos(a*9.F);
+        const float edge = .42F+.63F*std::sqrt(std::max(0.F,.5F+.5F*lobe))-notch+flow;
+        const float coverage = glm::clamp(.5F+(edge-r)*radius*width,0.F,1.F);
+        if (coverage <= .005F) continue;
+        const float vein = std::cos(31.F*a+4.F*r+std::sin(26.F*a+phase));
+        const float roll = .14F*std::sin(a*5.F)-.13F*vein;
+        const auto col = glm::mix(throat,rim,glm::smoothstep(.06F,.84F,r)) *
+                         (.95F+.063F*lobe+.043F*vein+.064F*std::sin(a*2.F));
+        const auto slope = tilt + (.34F-.87F*r)*offset + roll*glm::vec2(-offset.y,offset.x);
+        const auto p = std::size_t(y)*tile.w+unsigned(x);
+        tile.leaf_slope[p] = glm::mix(tile.leaf_slope[p],slope,coverage);
+        tile.stamp_pixel(unsigned(x),unsigned(y),coverage,.32F+.21F*r,col,.59F+.08F*vein,.76F+.21F*r,true);
+    }
+    const glm::vec3 pollen(.99F,.71F,.19F);
+    for (unsigned j = 0; j < 12; ++j) {
+        const float a = float(j)*2.39996323F;
+        const auto end = center+radius*rng.range(.18F,.46F)*
+            (x_axis*std::cos(a)+y_axis*(stretch*std::sin(a)));
+        const float s = .017F*radius;
+        const auto root = glm::mix(center,end,.36F);
+        draw_capsule_segment_on_tile(tile,x0,y0,x1,y1,root,end,s,s*.61F,
+            throat,glm::vec3(1.F,.96F,.78F),.47F,.61F,.91F,tilt+x_axis*.21F);
+        draw_capsule_segment_on_tile(tile,x0,y0,x1,y1,end,glm::mix(end,root,.128F),s*2.F,s*1.91F,
+            pollen,pollen*.76F,.59F,.72F,1.F,tilt+y_axis*.34F);
+    }
+}
+
+// Evaluate the taper in blade coordinates. Isotropic end caps in a tall,
+// narrow UV strip give every sedge the same blunt, square-cut summit.
+void grow_sedge(TileCanvas& tile, unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+                const AtlasTileStyle& style, glm::vec3 tip, bool meadow, Pcg32& rng) {
+    tile.leaf_slope.assign(tile.alpha.size(),glm::vec2(0));
+    const unsigned count = meadow ? 3 : 2;
+    const auto base = style.color_srgb;
+    const glm::vec3 straw(.702F,.59F,.296F);
+    for (unsigned i=0; i<count; ++i) {
+        const float f = (float(i)+.5F)/float(count)-.5F;
+        const float root = .5F+f*.71F+rng.range(-.048F,.048F);
+        const float end = .5F+f*rng.range(.56F,1.F)+rng.range(-.056F,.056F);
+        const float top = rng.range(.68F,.928F);
+        const float curve = rng.range(-.134F,.134F);
+        const float radius = meadow ? rng.range(.10F,.159F) : rng.range(.138F,.202F);
+        const float roll = rng.range(-1.F,1.F);
+        const float dry = std::min(1.F,style.dryness+(rng.next_01() < .113F ? .71F : 0.F));
+        const float size = float(tile.w);
+        const auto fresh = glm::mix(tip,glm::vec3(.45F,.68F,.25F),meadow ? .46F : .15F);
+        const auto pigment = glm::mix(fresh,straw,dry)*rng.range(.83F,1.19F);
+        const auto sheath = glm::mix(base*.67F,glm::vec3(.357F,.217F,.102F),.63F);
+        for (unsigned y=y0; y<=y1; ++y) {
+            const float t = (1.F-(float(y)+.5F)/float(tile.h))/top;
+            if (t >= 1.F) continue;
+            const float width = radius*(1.F-t*t*(.44F+.56F*t))*(1.F-.24F*std::abs(roll));
+            const float center = glm::clamp(glm::mix(root,end,t)+curve*4.F*t*(1.F-t),
+                                             .0625F+width,.9375F-width);
+            const int left = std::max(int(x0),int((center-width)*size)-1);
+            const int right = std::min(int(x1),int((center+width)*size)+1);
+            const auto c = glm::mix(sheath,pigment,glm::smoothstep(.037F,.81F,t));
+            for (int x=left; x<=right; ++x) {
+                const float dx = (float(x)+.5F)/size-center;
+                const float coverage = std::clamp(.51F+(width-std::abs(dx))*size,0.F,1.F);
+                if (coverage < .01F) continue;
+                const float u = std::clamp(dx/std::max(.6F/size,width),-1.F,1.F);
+                const float rib = std::exp(-std::abs(u)*14.F);
+                const float fiber = std::cos(21.F*u+roll*4.1F+1.4F*t);
+                const float rim = glm::smoothstep(.64F,1.F,std::abs(u));
+                const auto vein = glm::vec3(.154F,.119F,.047F)*std::max(rib,.62F*rim);
+                const auto color = c*(.94F+.097F*u+.061F*fiber+.11F*t)+vein;
+                const auto p = std::size_t(y)*tile.w+unsigned(x);
+                const auto slope = glm::vec2(roll*(t-.37F)+.63F*u+.074F*fiber,curve+t*.26F);
+                tile.leaf_slope[p] = glm::mix(tile.leaf_slope[p],slope,coverage);
+                tile.stamp_pixel(unsigned(x),y,coverage,.24F+.11F*rib,color,
+                                 .37F+.18F*dry+.09F*rim,.51F+.47F*t,true);
+            }
+        }
+    }
+}
+
+void draw_cattail_skin(TileCanvas& tile, unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+                       const AtlasTileStyle& style, unsigned seed) {
+    for (unsigned y=y0; y<=y1; ++y) {
+        const float t = float(y1-y)/float(y1-y0);
+        const auto stalk = glm::vec3(.436F,.429F,.145F)*(.47F+1.36F*t);
+        for (unsigned x=x0; x<=x1; ++x) {
+            const float grain = hash2d_01(int(x),int(y),seed);
+            const float rows = std::cos((t-.5F)*float(style.source.leaflets)*2.F*kTwoPi+2.F*grain);
+            const float velvet = .69F+.61F*grain+.081F*rows;
+            const float head = glm::smoothstep(.493F,.528F,t);
+            const auto pigment = glm::mix(stalk,style.color_srgb*velvet,head);
+            tile.stamp_pixel(x,y,1.F,.31F+head*(.46F*grain+.078F*rows),pigment,
+                             .47F+.41F*head,.65F+std::min(.35F,.74F*t),true);
+        }
+    }
+}
+
+// A grass panicle opens into many seed-bearing spikelets.
+void grow_seed_head(TileCanvas& tile, unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+                    const AtlasTileStyle& style, bool meadow, Pcg32& rng) {
+    tile.leaf_slope.assign(tile.alpha.size(),glm::vec2(0));
+    const auto count = style.source.leaflets;
+    const auto pigment = style.color_srgb;
+    const float curvature = rng.range(-.075F,.075F);
+    const float top = rng.range(.839F,.912F);
+    const float neck = top-(meadow ? rng.range(.22F,.34F) : rng.range(.147F,.248F));
+    const auto center = [=](float t) { return .5F+curvature*t*t; };
+    const auto stalk = glm::vec3(.436F,.429F,.145F);
+    const unsigned seed = unsigned(rng.next_01()*65535.F);
+    for (unsigned y=y0; y<=y1; ++y) {
+        const float t = 1.F-(float(y)+.5F)/float(tile.h);
+        const float s = (t-neck)/(top-neck);
+        if (t > top+.021F) continue;
+        const bool head = !meadow && s > 0.F && s < 1.F;
+        const float envelope = glm::smoothstep(0.F,.082F,std::min(s,1.F-s));
+        const float width = head ? .029F + .116F*style.source.scale*envelope : .052F-.036F*t;
+        const float axis = center(t);
+        for (unsigned x=x0; x<=x1; ++x) {
+            const float u = ((float(x)+.5F)/float(tile.w)-axis)/width;
+            const float grain = hash2d_01(int(x),int(y),seed);
+            const float cov = glm::clamp(.5F+(1.F-std::abs(u))*width*float(tile.w)+
+                (head ? .84F*(grain-.5F) : 0.F),0.F,1.F);
+            if (cov < .005F) continue;
+            const float rows = std::cos(s*float(count)*kTwoPi+grain);
+            const float profile = std::sqrt(std::max(0.F,1.F-u*u));
+            const auto col = head ? pigment*(.64F+.35F*profile+.31F*grain+.068F*rows) :
+                                    stalk*(.48F+.61F*t+.28F*profile);
+            tile.leaf_slope[std::size_t(y)*tile.w+x] = {u,.18F*rows};
+            tile.stamp_pixel(x,y,cov,.27F+.14F*profile,col,.59F,.67F+.29F*t,true);
+        }
+    }
+    if (!meadow) return;
+    for (unsigned i=0; i<count; ++i) {
+        const float s = (float(i)+.5F)/float(count);
+        const float t = glm::mix(neck,top,s);
+        const float side = (i%2U) ? -1.F : 1.F;
+        const auto joint = glm::vec2(center(t),t);
+        const float spread = std::min(.32F,rng.range(.126F,.327F)*(1.F-.58F*s)*style.source.scale);
+        const auto end = joint+glm::vec2(side*spread,rng.range(.012F,.047F)*(1.F-.49F*s));
+        const auto c = glm::mix(pigment,glm::vec3(.92F,.791F,.467F),rng.range(.25F,.90F));
+        const glm::vec2 tilt(side*.46F,rng.range(-.41F,.41F));
+        draw_capsule_segment_on_tile(tile,x0,y0,x1,y1,joint,end,.009F,.001F,
+            stalk,c,.31F,.56F,.95F,tilt);
+        draw_capsule_segment_on_tile(tile,x0,y0,x1,y1,glm::mix(joint,end,.41F),end,.013F,.002F,
+            c*.74F,c*1.06F,.38F,.52F,.92F,tilt);
+    }
+}
+
+void grow_inflorescence(TileCanvas& tile, unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+                        const AtlasTileStyle& style, Pcg32& rng) {
+    const auto stroke = [&](glm::vec2 a, glm::vec2 b, float ra, float rb, glm::vec3 ca, glm::vec3 cb, float h) {
+        draw_capsule_segment_on_tile(tile,x0,y0,x1,y1,a,b,ra,rb,ca,cb,h,.68F,.88F);
+    };
+    const auto count = style.source.leaflets;
+    const auto c = style.color_srgb;
+    const glm::vec3 stem(.31F,.29F,.095F);
+    const glm::vec2 collar(.5F,.055F), top(rng.range(.435F,.565F),.79F);
+    const auto bark = glm::vec3(.313F,.152F,.085F);
+    const float bow = rng.range(-.096F,.096F);
+    const auto leader = [&](float f) { return glm::mix(collar,top,f)+glm::vec2(bow*std::sin(f*kPi),0); };
+    for (unsigned j=0;j<7;++j) {
+        const float t = float(j)/7.F;
+        stroke(leader(t),leader(t+1.F/7.F),.0081F-.0051F*t,.007F-.0051F*t,bark,bark*1.3F,.14F);
+    }
+    std::array<glm::vec2,64> centers{};
+    const auto spurs = std::min(count,std::clamp((count+2)/3U,2U,12U));
+    for (unsigned i=0; i<spurs; ++i) {
+        const float v = (float(i)+rng.next_01()) / float(spurs);
+        const auto joint = leader(.12F+.76F*v);
+        const float sign = i % 2 == 0 ? -1.F : 1.F;
+        const auto end = joint+glm::vec2(sign*rng.range(.117F,.246F)*(1.1F-.56F*v),rng.range(.053F,.142F));
+        stroke(joint,end,.0043F,.0018F,bark,stem,.17F);
+        for (unsigned j=i, rank=0; j<count; j+=spurs,++rank) {
+            const float a = float(rank)*2.39996323F+rng.range(-.6F,.6F);
+            const auto axis = glm::vec2(sign*std::cos(a),std::sin(a));
+            const auto base = glm::mix(joint,end,rng.range(.44F,1.F));
+            centers.at(j) = glm::clamp(base+axis*rng.range(.038F,.131F),glm::vec2(.162F),glm::vec2(.838F));
+            stroke(base,centers[j],.0023F,.0014F,stem,bark*1.75F,.23F);
+        }
+    }
+    tile.leaf_slope.assign(tile.alpha.size(),glm::vec2(0));
+    for (unsigned i=0; i<count; ++i) {
+        const float r = rng.range(.041F,.079F)*style.source.scale;
+        const auto p = centers[i];
+        const float margin = std::min({p.x,p.y,1.F-p.x,1.F-p.y})-.066F;
+        draw_cherry_bloom(tile,x0,y0,x1,y1,p,std::min(r,margin*.86F),c,rng);
+    }
+}
+
+void grow_leaf_spray(TileCanvas& canvas, unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+                     const AtlasTileStyle& style, const VegetationRecipe& r,
+                     glm::vec3 tip, glm::vec3 vein, Pcg32& random) {
+    const auto& source = style.source;
+    const bool shaped = source.style == custom_leaf_style, willow = source.style == 19;
+    const auto kind = source.style == 15 ? BotanicalSpecies::ancient_oak :
+                      source.style == 16 ? BotanicalSpecies::sugar_maple : BotanicalSpecies::silver_birch;
+    const unsigned count = source.leaflets;
+    const float aspect = shaped ? source.outline.width_ratio * .5F :
+                         willow ? .148F : source.style == 16 ? .51F : source.style == 15 ? .39F : .47F;
+    const float size = std::clamp(std::sqrt(21.F/float(count)),.54F,1.62F) *
+        (willow ? .211F : source.style == 15 ? .161F : source.style == 16 ? .158F : .143F);
+    const auto wood = glm::mix(r.bark_color_srgb,glm::vec3(.287F,.177F,.081F),.89F);
+    const auto bud = glm::mix(vein,wood,.56F);
+    const auto stroke = [&](glm::vec2 a, glm::vec2 b, float ra, float rb, glm::vec3 ca, glm::vec3 cb) {
+        draw_capsule_segment_on_tile(canvas,x0,y0,x1,y1,a,b,ra,rb,ca,cb,.17F,.77F,.87F);
+    };
+    struct Blade {
+        glm::vec2 base;
+        float angle, length, width;
+    };
+    std::array<Blade,64> blades{};
+    unsigned used = 0;
+    const auto attach = [&](glm::vec2 node, float angle, float length, float stalk) {
+        const glm::vec2 d(std::sin(angle),std::cos(angle));
+        const auto base = node + d*stalk;
+        const float shank = count == 1 ? .011F : .00195F;
+        const auto offset = glm::vec2(d.y,-d.x)*stalk*random.range(-.16F,.16F);
+        auto from = node;
+        for (unsigned j = 1; j <= 3; ++j) {
+            const float t = float(j)/3.F;
+            const auto to = glm::mix(node,base,t)+offset*(4.F*t*(1.F-t));
+            stroke(from,to,shank*(1.09F-.35F*t),shank*(1.F-.35F*t),
+                   glm::mix(bud,vein*.71F,t-.32F),glm::mix(bud,vein*.71F,t));
+            from = to;
+        }
+        const float w = aspect*random.range(.73F,1.07F);
+        // The maximum width lies between the base and the apex. Bound the
+        // shoulder and the tip separately to keep them inside the UV guard.
+        for (glm::length_t k : {0,1}) {
+            const float room = d[k] > 0 ? .926F-base[k] : base[k]-.074F;
+            const float span = std::max(std::abs(d[k]),.48F*std::abs(d[k])+w*std::abs(d[1-k])*1.16F);
+            length = std::min(length,room/std::max(.04F,span));
+        }
+        length = std::max(.023F,length);
+        blades.at(used++) = {base,angle,length,std::max(.012F,length*w)};
+    };
+    const glm::vec2 start(.5F,.06F);
+    if (count == 1) {
+        attach(start,random.range(-.045F,.045F),.74F*source.scale,.126F);
+    } else {
+        // Alternate real lateral shoots along an arched leader. Spacing
+        // scales with the number of buds, so a dense twig still admits sky.
+        const auto per_shoot = unsigned(random.range(3.02F,5.99F));
+        const auto shoots = std::clamp((count+per_shoot/2U)/per_shoot,1U,std::min(count-1U,9U));
+        const float bow = random.range(-.057F,.057F);
+        const float drift = random.range(-.064F,.064F);
+        const float apex = willow ? .71F : .777F;
+        const auto main = [&](float t) {
+            return glm::vec2(.5F+bow*std::sin(kPi*t)+drift*t+
+                drift*.183F*std::sin(4.F*kPi*t),glm::mix(start.y,apex,t));
+        };
+        for (unsigned i = 0; i < 8; ++i) {
+            const float a = float(i)*.125F, b = a+.125F;
+            stroke(main(a),main(b),.0048F-.0036F*a,.0048F-.0036F*b,glm::mix(wood,bud,a),glm::mix(wood,bud,b));
+        }
+        const float side = random.next_01() < .5F ? -1.F : 1.F;
+        for (unsigned i = 0; i < shoots; ++i) {
+            const auto leaves = (count-1U)/shoots + unsigned(i < (count-1U)%shoots);
+            const float u = (float(i)+random.range(.21F,.73F))/float(shoots);
+            const float sign = (i & 1U) ? -side : side;
+            const auto fork = main(.093F+u*.73F);
+            const auto span = glm::vec2(sign*random.range(.171F,.278F)*(1.12F-.56F*u*u),
+                                         random.range(.062F,.188F) + .031F*u);
+            const float bend = sign*random.range(-.028F,.063F);
+            const auto twig = [&](float t) { return fork+span*t+glm::vec2(bend,-.016F)*std::sin(t*kPi); };
+            for (unsigned k = 0; k < 4; ++k) {
+                const float a = float(k)*.25F, b = a+.25F;
+                stroke(twig(a),twig(b),.0028F-.0017F*a,.0028F-.0017F*b,glm::mix(wood,bud,a),glm::mix(wood,bud,b));
+            }
+            const float heading = std::atan2(span.x,span.y);
+            for (unsigned j = 0; j < leaves; ++j) {
+                const bool terminal = j+1 == leaves;
+                const float t = terminal ? 1.F : .11F+.76F*(float(j)+random.range(.20F,.74F))/float(leaves-1U);
+                const float offset = terminal ? 0.F : sign*((j & 1U) ? -1.F : 1.F)*(1.48F-.41F*t);
+                const float angle = heading+offset*(willow ? .70F : 1.F)+random.range(-.38F,.38F);
+                const float length = size*source.scale*random.range(.77F,1.165F);
+                attach(twig(t),angle,length,random.range(.014F,.041F));
+            }
+        }
+        attach(main(1.F),random.range(-.37F,.37F),size*source.scale,.019F);
+    }
+    // Finish the wood first. A neighbouring petiole must never be drawn
+    // straight across an opaque leaf on a different shoot.
+    canvas.leaf_slope.assign(canvas.alpha.size(),glm::vec2(0));
+    for (unsigned i = 0; i < used; ++i) {
+        const auto& b = blades[i];
+        const float hue = random.range(-.21F,.23F)*r.color_variation;
+        const float age = random.range(.77F,1.17F);
+        auto pigment = style.color_srgb*age + glm::vec3(hue,.39F*hue,-.39F*hue);
+        pigment = glm::clamp(pigment,glm::vec3(.012F),glm::vec3(.97F));
+        const auto fresh = glm::mix(pigment*1.14F,tip,.18F);
+        const auto rib = glm::mix(fresh,vein,.53F)+glm::vec3(.21F,.136F,.128F);
+        draw_botanical_leaf_on_tile(canvas,x0,y0,x1,y1,kind,b.base,b.angle,b.length,b.width,
+            .26F+.24F*b.base.y,pigment*.85F,fresh,rib,style.dryness,random.next_01(),&source);
     }
 }
 
@@ -2008,6 +2733,113 @@ void draw_reed_tile(
                 0.28F + 0.08F * static_cast<float>(b % 3),
                 0.56F + 0.24F * t0,
                 0.68F + 0.32F * t0);
+        }
+    }
+}
+
+// Grow the woody framework first. The same seed controls the bends of a
+// shoot and the attachment of each fascicle to its local tangent.
+void grow_conifer_spray(TileCanvas& tile, unsigned x0, unsigned y0, unsigned x1, unsigned y1,
+                        const AtlasTileStyle& style, glm::vec3 tip, glm::vec3 wood, Pcg32& random) {
+    const auto pine = style.source.style == 17;
+    const auto base = style.color_srgb;
+    const auto bark = glm::mix(wood,glm::vec3(.41F,.237F,.126F),.53F);
+    const auto sheath = glm::vec3(.61F,.393F,.196F);
+    const float scale = style.source.scale;
+    const float px = 1.F/float(tile.w);
+    const unsigned count = style.source.leaflets;
+    struct Shoot {
+        glm::vec2 start, span, bow;
+        float radius;
+        glm::vec2 at(float t) const { return start + span*t + bow*(4.F*t*(1.F-t)); }
+        glm::vec2 tangent(float t) const { return span + bow*(4.F-8.F*t); }
+    };
+    const unsigned sides = pine ? unsigned(random.range(5.F,8.99F)) : unsigned(random.range(8.F,12.99F));
+    // At most twelve laterals with one spur each, plus the leader.
+    std::array<Shoot,25> shoots{};
+    auto& leader = shoots[0];
+    leader = {{.5F,.055F},{random.range(-.069F,.069F),pine ? .704F : .786F},
+              {random.range(-.054F,.054F),0.F},pine ? .009F : .0063F};
+    unsigned used = 1;
+    const float first_side = random.next_01() < .5F ? -1.F : 1.F;
+    for (unsigned i = 0; i < sides; ++i) {
+        const float t = (float(i)+random.range(.18F,.84F))/float(sides);
+        const float sign = (i & 1U) ? first_side : -first_side;
+        const auto start = leader.at(.093F+.69F*t);
+        const float spread = random.range(.244F,.334F)*(1.06F-.42F*t*t);
+        const float rise = random.range(.11F,.242F)*(pine ? 1.06F : .85F);
+        const auto bend = glm::vec2(sign*random.range(-.023F,.04F),random.range(-.071F,.016F));
+        const auto index = used++;
+        shoots[index] = {start,{sign*spread,std::min(.814F-start.y,rise)},bend,leader.radius*.66F};
+        if (t < .69F && random.next_01() < (pine ? .42F : .71F)) {
+            shoots.at(used++) = {shoots[index].at(random.range(.35F,.63F)),
+                {sign*random.range(.047F,.117F),random.range(.089F,.17F)},-bend*.42F,leader.radius*.40F};
+        }
+    }
+    for (const auto& s : std::span(shoots).first(used)) {
+        const unsigned chords = s.radius == leader.radius ? 9 : 5;
+        for (unsigned i = 0; i < chords; ++i) {
+            const float t = float(i)/float(chords), u = float(i+1)/float(chords);
+            const auto c = glm::mix(bark,sheath,t*.53F);
+            draw_capsule_segment_on_tile(tile,x0,y0,x1,y1,s.at(t),s.at(u),
+                s.radius*(1.F-.69F*t),s.radius*(1.F-.69F*u),c*.82F,c,.16F,.77F,.78F);
+        }
+    }
+    tile.leaf_slope.assign(tile.alpha.size(),glm::vec2(0));
+    for (const auto& s : std::span(shoots).first(used)) {
+        const bool main = s.radius == leader.radius;
+        const bool spur = s.radius < leader.radius*.49F;
+        const float age = random.range(.78F,1.19F);
+        const float phase = random.range(-kPi,kPi);
+        const float spacing = main ? 1.85F : spur ? .57F : 1.F;
+        const auto bundles = std::max(1U,unsigned(std::round(spacing*float(count))));
+        const float bias = !pine ? .04F : main ? .52F : .16F;
+        for (unsigned i = 0; i < bundles; ++i) {
+            const float t = glm::mix(bias,1.F,(float(i)+random.range(.06F,.94F))/float(bundles));
+            const auto point = s.at(t), axis = s.tangent(t);
+            const float theta = std::atan2(axis.x,axis.y);
+            const float az = phase+float(i)*2.39996323F;
+            const float sign = std::sin(az) > 0.F ? 1.F : -1.F;
+            const float depth = std::cos(az);
+            const float spread = pine ? random.range(.27F,1.49F)*(1.16F-.62F*t) :
+                random.range(.68F,1.52F)*(1.02F-.29F*t);
+            const float pitch = theta+sign*spread;
+            const auto tone = glm::mix(base,tip,t*.6F+.34F)*age*random.range(.82F,1.23F);
+            const float drought = std::min(1.F,style.dryness + (random.next_01() < .041F && t < .62F ? .83F : 0.F));
+            const float length = (pine ? .151F : .076F)*scale*random.range(.63F,1.17F) *
+                (1.F-.22F*t)*(spur ? .80F : 1.F);
+            const float width = (pine ? .00216F : .00298F)*random.range(.74F,1.18F);
+            const auto root = glm::mix(tone*.51F,bark,.19F);
+            // Pine needles emerge in pairs. Spruce needles spiral around
+            // the shoot, with a shorter layer foreshortened towards the eye.
+            for (unsigned j = 0; j < 2; ++j) {
+                const float a = j == 0 ? pitch : pine ? pitch+sign*random.range(.069F,.226F) :
+                    theta-sign*random.range(.19F,1.29F);
+                const auto d = glm::vec2(std::sin(a),std::cos(a));
+                const auto side = glm::vec2(d.y,-d.x);
+                const float projected = j == 0 ? 1.F : pine ? random.range(.79F,1.19F) : random.range(.57F,.93F);
+                float len = length*projected;
+                const float margin = random.range(.079F,.111F);
+                for (int k = 0; k != 2; ++k) {
+                    const float room = d[k] > 0 ? 1.F-margin-point[k] : point[k]-margin;
+                    len = std::min(len,room/std::max(.001F,std::abs(d[k])));
+                }
+                if (len < .011F) continue;
+                const auto end = point + d*len;
+                const auto arc = side*len*(pine ? random.range(-.047F,.102F) : random.range(-.04F,.057F))*sign;
+                const auto mid = glm::mix(point,end,.49F)+arc;
+                const auto slope = side*(depth*.65F+random.range(-.31F,.31F)) + d*(.23F+.18F*depth);
+                const auto pigment = glm::mix(tone*(.98F+.18F*depth),sheath,drought);
+                const auto fresh = pigment*1.17F + (pine ? glm::vec3(.067F,.084F,.019F) :
+                                                             glm::vec3(.048F,.079F,.076F));
+                const float r = std::max(width,.29F*px);
+                const float ao = .73F+.19F*t;
+                const float rough = .42F+.14F*drought;
+                draw_capsule_segment_on_tile(tile,x0,y0,x1,y1,point,mid,r*.76F,r,
+                    root,pigment,.31F,rough,ao,slope);
+                draw_capsule_segment_on_tile(tile,x0,y0,x1,y1,mid,end,r,.17F*r,
+                    pigment,fresh,.38F,rough,ao+.054F,slope+side*(.09F*sign));
+            }
         }
     }
 }
@@ -2226,6 +3058,43 @@ void draw_palm_frond_strip(
     }
 }
 
+void draw_fruit_tile(TileCanvas& canvas, const AtlasTileStyle& style, unsigned seed,
+                     unsigned guard_x, unsigned guard_y) {
+    // Put the wrap seam in a padded region, just like leaf tiles. The same
+    // atlas and material carry the fruit, including its own roughness and AO.
+    const auto form = style.source.form();
+    for (unsigned y = 0; y < canvas.h; ++y) {
+        const float t = 1.F-glm::clamp((float(y)-float(guard_y)) / float(canvas.h-2*guard_y-1),0.F,1.F);
+        for (unsigned x = 0; x < canvas.w; ++x) {
+            const float u = glm::clamp((float(x)-float(guard_x)) / float(canvas.w-2*guard_x-1),0.F,1.F);
+            const float grain = smooth_value_noise_periodic(u,t,53,35,seed);
+            const float stain = smooth_value_noise_periodic(u,t,11,9,seed+5);
+            float value = .72F+.34F*stain+.16F*grain, h = .44F+.09F*grain, rough = .40F;
+            if (form == FruitForm::cone || form == FruitForm::catkin) {
+                const float f = form == FruitForm::cone ? 1.F : 1.68F;
+                const float row = t * 8.F*f + .152F*stain;
+                const float band = std::floor(row);
+                const float cell = glm::fract(u*std::round(9.F*f) + band*.5F);
+                const float scale = std::sin(kPi*cell)*std::sin(kPi*(row-band));
+                h = .22F + .48F * scale + .12F * grain;
+                value *= .59F + scale * (.62F + .33F * (row-band));
+                rough = .77F;
+            } else if (form == FruitForm::coconut) {
+                const float fibre = smooth_value_noise_periodic(u,t,91,5,seed+19);
+                h += .14F*fibre;
+                value *= .7F+.41F*fibre+.09F*std::sin(kTwoPi*3.F*u);
+                rough = .6F+.17F*grain;
+            } else {
+                value *= .94F+.25F*glm::smoothstep(.81F,.95F,grain);
+                rough = .31F+.16F*stain;
+            }
+            const float scar = glm::smoothstep(.92F,1.F,t+.028F*stain);
+            const auto col = glm::mix(style.color_srgb * value, glm::vec3(.17F,.12F,.045F),scar);
+            canvas.stamp_pixel(x,y,1.F,h-.21F*scar,col,rough,.68F+.32F*glm::smoothstep(0.F,.47F,t),false);
+        }
+    }
+}
+
 void generate_foliage_textures(
     const VegetationRecipe& recipe,
     const BotanicalSpecies species,
@@ -2272,8 +3141,7 @@ void generate_foliage_textures(
 
     const BotanicalTextureLibrary& lib = load_botanical_texture_library();
     const std::size_t fol_style_idx = resolve_foliage_style(recipe, species);
-    const std::size_t photo_idx = is_palm ? ((recipe.foliage_style == 0U) ? 4U : fol_style_idx) : fol_style_idx;
-    const BotanicalPhotoSample& photo = lib.foliages[photo_idx];
+    const std::size_t plant_photo = is_palm && recipe.foliage_style == 0U ? 4U : fol_style_idx;
     const bool use_specialized_shape =
         (recipe.foliage_style == 0U) &&
         (species == BotanicalSpecies::woodland_fern || species == BotanicalSpecies::wetland_reed);
@@ -2284,7 +3152,7 @@ void generate_foliage_textures(
     const std::uint8_t cutoff_u8 = to_unorm8(recipe.alpha_cutoff);
     std::uint64_t opaque_count = 0U;
 
-    const std::uint32_t total_tiles = cols * rows;
+    const std::uint32_t total_tiles = std::min(cols * rows,static_cast<unsigned>(tiles.size()));
     for (std::uint32_t t_idx = 0U; t_idx < total_tiles; ++t_idx) {
         const std::uint32_t tx = t_idx % cols;
         const std::uint32_t ty = t_idx / cols;
@@ -2307,8 +3175,12 @@ void generate_foliage_textures(
             glm::mix(base_c, glm::max(recipe.leaf_tip_srgb, base_c * 1.18F), 0.35F));
         const glm::vec3 vein_c = glm::mix(base_c * 1.16F, glm::vec3(0.72F, 0.74F, 0.30F), 0.28F);
 
-        const bool used_photo = (!use_specialized_shape && photo.valid());
-        if (used_photo) {
+        const auto source = style.source.style;
+        const auto& photo = lib.foliages.at(source > 0 && source <= 13 ? source - 1U : plant_photo);
+        const bool used_photo = source < 14 && (source || !use_specialized_shape) && photo.valid();
+        if (style.source.is_fruit()) {
+            draw_fruit_tile(canvas,style,tile_seed,guard_x,guard_y);
+        } else if (used_photo) {
             const glm::vec3 twig_c = glm::mix(recipe.bark_color_srgb, glm::vec3(0.30F, 0.22F, 0.15F), 0.50F);
             const glm::vec3 dry_col = recipe.leaf_dry_srgb;
             const bool flip_u = (t_idx % 2U) != 0U;
@@ -2382,10 +3254,22 @@ void generate_foliage_textures(
                     canvas.ao[p] = px_ao;
                 }
             }
+        } else if (source == 17 || source == 18) {
+            grow_conifer_spray(canvas,gx0,gy0,gx1,gy1,style,tip_c,recipe.bark_color_srgb,trng);
+        } else if (source == cattail_style) {
+            draw_cattail_skin(canvas,gx0,gy0,gx1,gy1,style,tile_seed);
+        } else if (source == 21) {
+            grow_seed_head(canvas,gx0,gy0,gx1,gy1,style,recipe.grass_tile.enabled,trng);
+        } else if (source == 20) {
+            grow_inflorescence(canvas,gx0,gy0,gx1,gy1,style,trng);
+        } else if (source >= 14) {
+            grow_leaf_spray(canvas, gx0, gy0, gx1, gy1, style, recipe, tip_c, vein_c, trng);
         } else if (is_palm) {
             draw_palm_frond_strip(canvas, gx0, gy0, gx1, gy1, species, style, t_idx, tile_seed);
         } else if (species == BotanicalSpecies::woodland_fern) {
             draw_fern_frond_on_tile(canvas, gx0, gy0, gx1, gy1, base_c, tip_c, style.dryness, tile_seed);
+        } else if (recipe.graph && species == BotanicalSpecies::wetland_reed) {
+            grow_sedge(canvas,gx0,gy0,gx1,gy1,style,tip_c,recipe.grass_tile.enabled,trng);
         } else if (species == BotanicalSpecies::wetland_reed) {
             draw_reed_tile(canvas, gx0, gy0, gx1, gy1, base_c, tip_c, style.dryness, t_idx, tile_seed);
         } else if (species == BotanicalSpecies::nordic_pine || species == BotanicalSpecies::alpine_spruce) {
@@ -2464,6 +3348,23 @@ void generate_foliage_textures(
             }
         }
 
+        if (style.snow > 0.F) {
+            for (unsigned y = gy0; y <= gy1; ++y) for (unsigned x = gx0; x <= gx1; ++x) {
+                const auto p = std::size_t(y)*tile_w + x;
+                if (canvas.alpha[p] < .01F) continue;
+                const float u = float(x)/float(tile_w), v = float(y)/float(tile_h);
+                const float field = .64F*smooth_value_noise_periodic(u,v,6,7,tile_seed) +
+                                    .36F*smooth_value_noise_periodic(u,v,28,31,tile_seed+46);
+                const bool needles = source == 17 || source == 18;
+                const float cover = needles ?
+                    glm::smoothstep(.87F,1.26F,field + .77F*style.snow + .16F*(.64F-v)) :
+                    glm::smoothstep(.88F,1.16F,field + style.snow + .08F*(1.F-v));
+                canvas.color[p] = glm::mix(canvas.color[p],glm::vec3(.82F,.89F,.96F)*(.83F+.22F*field),cover);
+                if (!canvas.leaf_slope.empty()) canvas.leaf_slope[p] *= 1.F-.74F*cover;
+                canvas.height[p] += .21F*cover;
+                canvas.rough[p] = glm::mix(canvas.rough[p],.91F,cover);
+            }
+        }
         // Convert tile heightfield -> tangent normal map & pack tile buffers
         constexpr float kNormalStrength = 1.25F;
         for (std::uint32_t y = 0U; y < tile_h; ++y) {
@@ -2490,9 +3391,10 @@ void generate_foliage_textures(
                                      canvas.height[static_cast<std::size_t>(y) * tile_w + xm];
                     const float dy = canvas.height[static_cast<std::size_t>(yp) * tile_w + x] -
                                      canvas.height[static_cast<std::size_t>(ym) * tile_w + x];
-                    const glm::vec3 n = safe_normalize(
-                        glm::vec3(-dx * kNormalStrength, +dy * kNormalStrength, 1.0F),
-                        glm::vec3(0.0F, 0.0F, 1.0F));
+                    auto slope = glm::vec2(-dx * kNormalStrength, +dy * kNormalStrength);
+                    if (!canvas.leaf_slope.empty() && canvas.leaf_slope[p] != glm::vec2(0.F))
+                        slope = canvas.leaf_slope[p];
+                    const auto n = safe_normalize(glm::vec3(slope,1.F),glm::vec3(0,0,1));
                     tile_normal_u8[idx + 0U] = to_unorm8(n.x * 0.5F + 0.5F);
                     tile_normal_u8[idx + 1U] = to_unorm8(n.y * 0.5F + 0.5F);
                     tile_normal_u8[idx + 2U] = to_unorm8(n.z * 0.5F + 0.5F);
@@ -2562,13 +3464,31 @@ void generate_bark_textures(
     for (std::uint32_t y = 0U; y < res; ++y) {
         const float v = static_cast<float>(y) / static_cast<float>(res);
         for (std::uint32_t x = 0U; x < res; ++x) {
-            const float u = static_cast<float>(x) / static_cast<float>(res);
+            const float atlas_u = static_cast<float>(x) / static_cast<float>(res);
+            const bool birch = recipe.graph && species == BotanicalSpecies::silver_birch;
+            const bool young = birch && atlas_u < young_bark_u;
+            const float tex_u = birch ? glm::clamp(
+                (atlas_u-(young ? 0.F : young_bark_u)-bark_gutter) /
+                ((young ? young_bark_u : 1.F-young_bark_u)-2.F*bark_gutter),0.F,1.F) : atlas_u;
+            const float snow = recipe.graph ? recipe.graph->snow : 0.F;
+            const bool exposed = !young && snow > 0.F && tex_u >= snow_branch_u;
+            const float u = snow <= 0.F || young ? tex_u : glm::clamp(
+                (tex_u - (exposed ? snow_branch_u : 0.F) - bark_gutter) /
+                ((exposed ? 1.F - snow_branch_u : snow_branch_u) - 2.F*bark_gutter), 0.F, 1.F);
             float h = 0.5F;
             float crevice_ao = 1.0F;
             float roughness_detail = 0.0F;
             glm::vec3 col = recipe.bark_color_srgb;
 
-            if (bark_photo.valid()) {
+            if (young) {
+                // The current year's growth has a thin russet cuticle. White
+                // papery bark only develops on the older scaffold.
+                const float buds = smooth_value_noise_periodic(u,v,8,92,recipe.seed+91U);
+                const float grain = smooth_value_noise_periodic(u,v,18,17,recipe.seed+27U);
+                h = .37F+.17F*grain+.24F*buds;
+                col = glm::vec3(.316F,.205F,.113F)*(.54F+.81F*grain+.24F*buds)+
+                    glm::vec3(.22F,.19F,.16F)*glm::smoothstep(.75F,.91F,buds);
+            } else if (bark_photo.valid()) {
                 const glm::vec4 s = sample_photo_rgba(bark_photo, u + u_off, v + v_off, true);
                 const float lum = glm::dot(glm::vec3(s), glm::vec3(0.299F, 0.587F, 0.114F));
                 const glm::vec3 safe_mean = glm::max(bark_photo.mean_rgb, glm::vec3(0.08F));
@@ -2641,6 +3561,19 @@ void generate_bark_textures(
                 }
             }
 
+            if (snow > 0.F) {
+                const float flecks = smooth_value_noise_periodic(u,v,37,18,recipe.seed + 159U);
+                const float frost = glm::smoothstep(.77F,1.07F,.54F*h + .46F*flecks + .49F*snow) * snow;
+                const float drift = smooth_value_noise_periodic(u,v,9,6,recipe.seed + 173U);
+                const float facing = exposed ? -std::cos(u*kTwoPi) : -1.F;
+                const float depth = facing + .65F*snow + .43F*(drift-.5F) + .29F*(flecks-.5F);
+                const float powder = glm::smoothstep(.49F,.94F,depth) * glm::smoothstep(0.F,.34F,snow);
+                const float coverage = glm::max(frost, powder);
+                col = glm::mix(col,glm::vec3(.86F,.9F,.94F) * (.94F + .10F*flecks),coverage);
+                crevice_ao = glm::mix(crevice_ao,1.F,coverage);
+                roughness_detail = glm::mix(roughness_detail, .92F - recipe.bark_roughness, coverage);
+                h = glm::mix(h + frost * .09F, .67F + .13F*drift + .04F*flecks, powder);
+            }
             height_field[static_cast<std::size_t>(y) * res + x] = h;
             const std::size_t idx = (static_cast<std::size_t>(y) * res + x) * 4U;
             out_albedo.pixels[idx + 0U] = to_unorm8(col.r);
@@ -2697,10 +3630,19 @@ void generate_grass_textures(
     out_orm.height = res;
     out_orm.pixels.resize(static_cast<std::size_t>(res) * res * 4U);
 
-    const glm::vec3 base_c = glm::mix(recipe.leaf_base_srgb, tint_srgb, 0.35F);
-    const glm::vec3 tip_c = glm::mix(recipe.leaf_tip_srgb, tint_srgb * 1.15F, 0.30F);
-    const float dry = std::clamp(recipe.dryness_amount, 0.0F, 1.0F);
-    const float autumn = std::clamp(recipe.autumn_amount, 0.0F, 1.0F);
+    auto base_c = glm::mix(recipe.leaf_base_srgb, tint_srgb, 0.35F);
+    auto tip_c = glm::mix(recipe.leaf_tip_srgb, tint_srgb * 1.15F, 0.30F);
+    float dry = std::clamp(recipe.dryness_amount, 0.0F, 1.0F);
+    float autumn = std::clamp(recipe.autumn_amount, 0.0F, 1.0F);
+    if (recipe.graph) {
+        switch (recipe.graph->season) {
+        case Season::spring: tip_c = glm::mix(tip_c,glm::vec3(.64F,.83F,.26F),.52F); autumn = 0; break;
+        case Season::summer: autumn = 0; break;
+        case Season::autumn: autumn = std::max(autumn,.58F); dry = std::max(dry,.27F); break;
+        case Season::winter: autumn = 0; dry = std::max(dry,.72F); break;
+        default: break;
+        }
+    }
     const float gloss = std::clamp(recipe.foliage_gloss, 0.0F, 1.0F);
     const float base_blade_rough = glm::mix(0.88F, 0.30F, gloss);
     std::vector<float> height_field(static_cast<std::size_t>(res) * res, 0.5F);
@@ -2723,6 +3665,24 @@ void generate_grass_textures(
             const float dry_tip = std::clamp(dry * (0.45F + 0.95F * t_blade), 0.0F, 1.0F);
             col = glm::mix(col, recipe.leaf_dry_srgb, dry_tip);
             col *= (0.90F + 0.14F * midrib + 0.08F * ribs + 0.08F * (micro - 0.5F));
+            if (recipe.graph) {
+                // The two lanes of the relief flank a pale vascular keel.
+                // Keep the slow pigment variation visible below the mip at
+                // which the parallel fibres become too small to resolve.
+                const float outer = glm::smoothstep(.65F,1.F,std::abs(cx));
+                const float streak = smooth_value_noise_periodic(side01,v_img,42,3,recipe.seed+613U);
+                const float sheath = glm::smoothstep(.045F,.34F,t_blade);
+                const float light = glm::smoothstep(.39F,.98F,t_blade);
+                const float fade = glm::smoothstep(.82F,1.08F,t_blade+.16F*(streak-.5F));
+                const float detail = .78F+.16F*ribs+.22F*midrib+.21F*outer+.28F*streak+.089F*cx;
+                col *= detail*(.72F+.19F*sheath+.22F*light);
+                col.r += col.g*(.10F+.16F*light)*std::min(1.F,2.1F*recipe.color_variation)*(1.F-dry);
+                col += glm::vec3(.121F,.095F,.085F)*(midrib+.58F*outer)*sheath;
+                col = glm::mix(col,glm::vec3(.83F,.721F,.395F),fade*(.29F+.57F*dry));
+            }
+            const float ice = recipe.graph ? recipe.graph->snow * glm::smoothstep(
+                .58F,1.30F,t_blade + micro*.38F + recipe.graph->snow*.25F) : 0.F;
+            col = glm::mix(col,glm::vec3(.86F,.905F,.935F),ice);
 
             const float h = 0.35F + 0.32F * (1.0F - cx * cx) + 0.22F * midrib + 0.11F * ribs;
             height_field[static_cast<std::size_t>(y) * res + x] = h;
@@ -2739,13 +3699,13 @@ void generate_grass_textures(
                 minimum_pbr_roughness,
                 1.0F);
             out_orm.pixels[idx + 0U] = to_unorm8(blade_ao);
-            out_orm.pixels[idx + 1U] = to_unorm8(blade_rough);
+            out_orm.pixels[idx + 1U] = to_unorm8(glm::mix(blade_rough,.68F,ice));
             out_orm.pixels[idx + 2U] = 0U;
             out_orm.pixels[idx + 3U] = 255U;
         }
     }
 
-    constexpr float strength = 2.4F;
+    const float strength = recipe.graph ? 4.75F : 2.4F;
     for (std::int32_t y = 0; y < static_cast<std::int32_t>(res); ++y) {
         const std::int32_t ym = std::max(0, y - 1);
         const std::int32_t yp = std::min(static_cast<std::int32_t>(res) - 1, y + 1);
@@ -4161,6 +5121,282 @@ std::vector<std::uint32_t> grass_tile_roots(const VegetationRecipe& recipe) {
     return roots;
 }
 
+// A progressive sample of the spatially ordered crown. Every prefix visits
+// distant groups before filling the gaps, so LODs use nested leaf sites.
+[[nodiscard]] unsigned spatial_key(glm::vec3 point) {
+    const auto scatter = [](float v) {
+        auto x = unsigned(std::clamp((v + 1.F) * 511.5F, 0.F, 1023.F));
+        x = (x | x << 16U) & 0x030000ffU;
+        x = (x | x << 8U) & 0x0300f00fU;
+        x = (x | x << 4U) & 0x030c30c3U;
+        return (x | x << 2U) & 0x09249249U;
+    };
+    return scatter(point.x) | (scatter(point.z) << 1U) | (scatter(point.y) << 2U);
+}
+
+void record_surface(std::vector<GrowthSurfaceRange>& ranges, std::size_t end, unsigned id) {
+    // The graph vertex budget keeps these offsets within the picker's u32 range.
+    if (end == 0 || (!ranges.empty() && end == ranges.back().end_index)) return;
+    if (!ranges.empty() && ranges.back().node_id == id) ranges.back().end_index = unsigned(end);
+    else ranges.push_back({unsigned(end),id});
+}
+
+[[nodiscard]] bool build_graph_meshes(
+    const VegetationRecipe& r, std::span<const std::uint32_t> tile_roots,
+    std::array<MeshAccumulator, model_lod_count>& wood,
+    std::array<std::vector<FoliageClusterSpec>, model_lod_count>& clusters,
+    std::span<GrowthNodeReport> reports,
+    std::vector<GrowthSurfaceRange>& surfaces,
+    std::string& error) {
+    const auto& g = *r.graph;
+    std::vector<PlantSite> sites;
+    if (tile_roots.empty()) sites.push_back({{}, r.seed});
+    for (const auto id : tile_roots) {
+        const auto p = (gpu_grass_root_uv(id) - .5F) * grass_tile_width(r);
+        sites.push_back({{p.x,0,p.y},gpu_grass_hash_u32(r.seed ^ id)});
+    }
+    PlantSkeleton skeleton;
+    if (!grow_plant(r, sites, skeleton, error)) return false;
+    const auto palm = r.archetype == VegetationArchetype::palm_tree;
+    const auto tuft = r.archetype == VegetationArchetype::grass_tuft;
+    const auto level = r.lod_keep_ratios;
+    std::vector<TrunkRoot> roots;
+    for (const auto& a : skeleton.axes) {
+        const auto& node = g.nodes[a.node];
+        if (a.parent == planting_site || node.kind != GrowthKind::roots || node.guide || node.offset > 0.F) continue;
+        const auto& parent = skeleton.axes[a.parent];
+        if (parent.parent != planting_site || g.nodes[parent.node].kind != GrowthKind::stem) continue;
+        const auto span = a.points[std::max(1U,a.segments/2U)] - a.points[0];
+        const float weight = std::clamp(.68F+a.radii[0]/parent.radii[0],0.F,1.F);
+        roots.push_back({a.parent,weight*safe_normalize({span.x,0.F,span.z},{1.F,0.F,0.F})});
+    }
+    std::ranges::sort(roots,{},&TrunkRoot::parent);
+    // The first three fractions are authored, even on long fronds. Their
+    // area falls off more slowly on the last two levels to preserve outlines.
+    const std::array keep{1.F, level[0], level[1], level[2],
+        level[2] * (palm ? .76F : tuft ? .66F : .46F), level[2] * (palm ? .58F : tuft ? .41F : .20F)};
+
+    struct SpraySample {
+        unsigned key{}, source{};
+        FoliageClusterSpec card;
+    };
+    std::vector<SpraySample> leaves;
+    leaves.reserve(skeleton.sprays.size());
+    for (unsigned index = 0; index < skeleton.sprays.size(); ++index) {
+        const auto& s = skeleton.sprays[index];
+        const auto& n = g.nodes.at(s.node);
+        const auto center = s.base + s.direction * (s.length * .46F);
+        const float h = glm::clamp(center.y / r.height_meters, 0.F, 1.F);
+        const float radius = glm::length(glm::vec2(center.x,center.z)) / r.canopy_radius_meters;
+        const float variation = gpu_grass_hash_unit(s.seed ^ 0x129a517bU);
+        const auto app = evaluate_cluster_appearance(r, s.base, h, radius, variation, s.dry, &n);
+        if (app.pruned) continue;
+        FoliageClusterSpec c{};
+        c.procedural = true;
+        c.node = s.node;
+        c.source = leaf_source(n);
+        // A plant-wide photo replaces complete sprays. Keep close-up single
+        // blades, blossoms and fruit in their own cells at their true size.
+        if (r.foliage_style && c.source.leaflets > 1 && (c.source.style <= 19 ||
+            c.source.style == custom_leaf_style) && (n.kind == GrowthKind::leaves || n.kind == GrowthKind::needles))
+            c.source = LeafSource{.style = r.foliage_style};
+        const bool fruit = n.kind == GrowthKind::fruit;
+        c.center = s.base;
+        c.lobe_center = s.parent == planting_site ? glm::vec3(0,r.height_meters*.22F,0)
+            : skeleton.axes[s.parent].points[0];
+        c.forward_dir = s.direction;
+        c.half_extent = s.width * (palm && !fruit ? .5F/.42F : .5F);
+        c.length_ratio = s.length / (2.F * c.half_extent);
+        c.arch_camber = s.length * n.bend;
+        c.lateral_cup = s.width * .095F;
+        const bool single = n.kind == GrowthKind::leaves && c.source.leaflets == 1;
+        c.spherize_weight = n.kind == GrowthKind::needles ? .46F : single ? .095F : .32F;
+        c.roll_angle = n.twist * (2.F * gpu_grass_hash_unit(s.seed ^ 107U) - 1.F);
+        c.color_srgb = app.color_srgb;
+        // A tile seeds the shoot outline as well as its fitted mesh. Keep
+        // the same partition when seasonal pigment changes on a living shoot.
+        c.palette_key = !palm && !tuft && (g.season == Season::autumn || g.season == Season::spring)
+            ? evaluate_cluster_appearance(r,s.base,h,radius,variation,s.dry,&n,true).color_srgb
+            : app.color_srgb;
+        c.ao_factor = app.ao;
+        c.dryness = app.dryness;
+        c.snow = g.snow * glm::clamp(.65F + .31F*h + .24F*variation, 0.F, 1.F);
+        c.is_dry_skirt = s.dry;
+        c.is_palm_frond = n.kind == GrowthKind::fronds;
+        const unsigned style = n.foliage_style ? n.foliage_style : r.foliage_style;
+        c.divided_frond = c.is_palm_frond && (style == 6 || style == 12 || style == 13);
+        c.is_ribbon_frond = n.kind == GrowthKind::ribbons;
+        c.is_sedge = c.is_ribbon_frond && (g.botany == BotanicalSpecies::wetland_reed ||
+                                           c.source.style == cattail_style);
+        c.tip_twist = c.roll_angle * 1.6F;
+        c.side_curve = n.noise * (2.F*variation-1.F);
+        c.frond_arch = r.frond_arch * n.gravity * (1.27F - s.order * .57F);
+        c.gravity_droop = c.is_ribbon_frond ? n.gravity * r.frond_arch / .55F * (1.18F - .55F*s.order)
+                                              : s.length * n.gravity;
+        if (!c.is_palm_frond && !c.is_ribbon_frond && s.base.y > 0.F && s.direction.y < .25F) {
+            // Shorten pendulous tips as they approach the ground. Moving the
+            // attachment or clamping individual vertices would detach a twig
+            // from its parent or collapse a complete row of the sheet.
+            const float lateral = std::sqrt(std::max(0.F, 1.F-s.direction.y*s.direction.y));
+            const float reach = std::max(0.F, c.gravity_droop-s.length*s.direction.y) +
+                lateral * (c.half_extent + std::abs(c.arch_camber) + c.lateral_cup);
+            const auto scale = std::clamp(s.base.y / std::max(reach,.001F),.06F,1.F);
+            c.half_extent *= scale;
+            c.arch_camber *= scale;
+            c.lateral_cup *= scale;
+            c.gravity_droop *= scale;
+        }
+        c.ribbon_segs = n.segments;
+        c.card_cols = (single || (s.width > r.canopy_radius_meters*.255F && g.detail > 1.15F)) ? 2U : 1U;
+        c.card_rows = std::max(1U, unsigned(std::ceil(float(n.segments) * std::min(1.F,g.detail))));
+        if (c.card_rows == 2 && (n.kind == GrowthKind::leaves || n.kind == GrowthKind::needles) &&
+            !single && g.detail <= 1.F) {
+            const float bend = std::abs(kPi * c.arch_camber) + c.gravity_droop;
+            const auto threshold = std::max(r.height_meters,r.canopy_radius_meters) * .0029F;
+            if (.25F*bend < threshold) c.card_rows = 1;
+        }
+        if (fruit || c.source.style == cattail_style) {
+            c.card_rows = std::max(2U,c.card_rows);
+            c.card_cols = std::max(3U,unsigned(std::ceil(float(n.sides)*std::min(1.F,g.detail))));
+        }
+        const auto normalized = glm::vec3(center.x / r.canopy_radius_meters, h*2.F - 1.F,
+                                          center.z / r.canopy_radius_meters);
+        leaves.push_back({spatial_key(normalized),index,c});
+    }
+
+    std::ranges::sort(leaves, [](const SpraySample& a, const SpraySample& b) {
+        return a.key != b.key ? a.key < b.key : a.source < b.source;
+    });
+    // Keep two independent sequences. Adding a few cones must not change
+    // which fronds or shoots survive a LOD transition.
+    const auto split = std::stable_partition(leaves.begin(),leaves.end(),
+        [](const auto& s) { return !s.card.source.is_fruit(); });
+    const auto shoots = std::size_t(split-leaves.begin());
+    const auto count = shoots ? shoots : leaves.size();
+    std::vector<std::size_t> priority;
+    priority.reserve(leaves.size());
+    const auto rank = [&](std::size_t offset, std::size_t length) {
+        const auto size = std::bit_ceil(length);
+        for (std::size_t i = 0; i < size; ++i) {
+            std::size_t reversed = 0;
+            for (std::size_t k = 1; k < size; k <<= 1U) reversed = reversed*2U + ((i & k) ? 1U : 0U);
+            if (reversed < length) priority.push_back(offset+reversed);
+        }
+    };
+    rank(0,count);
+    rank(count,leaves.size()-count);
+    std::vector<AxisStrip> strips(skeleton.axes.size());
+    const auto bare = leaves.empty() && !skeleton.axes.empty() ?
+        rank_bare_branches(g,skeleton) : std::vector<unsigned>{};
+    float branch_area = 0.F;
+    for (unsigned lod = 0; lod < model_lod_count; ++lod) {
+        auto& mesh = wood[lod];
+        for (unsigned i = 0; i < skeleton.axes.size(); ++i) {
+            const auto& a = skeleton.axes[i];
+            auto& strip = strips[i];
+            glm::vec3 translation{};
+            if (a.parent != planting_site) {
+                const auto& prev = strips[a.parent];
+                if (!prev.size) { strip = {}; continue; }
+                const auto& p = skeleton.axes[a.parent];
+                const float t = a.parent_t * float(p.segments);
+                const auto k = std::min(unsigned(t), p.segments-1U);
+                translation = prev.sample(a.parent_t) - glm::mix(p.points[k], p.points[k+1], t - float(k));
+            }
+            strip = sample_plant_axis(r, a, lod, leaves.empty(), translation, !bare.empty() && bare[i] >= lod);
+        }
+        // Past LOD1 a full end ring costs more triangles than the entire
+        // simplified twig. Preserve the continuous axes and use cone tips.
+        if (lod <= 1 && (!bare.empty() || r.archetype == VegetationArchetype::conifer_tree))
+            support_forks(g,skeleton,strips);
+        if (!bare.empty())
+            branch_area = preserve_branch_coverage(g,skeleton,strips,
+                std::max(r.height_meters,r.canopy_radius_meters),branch_area);
+        std::size_t next_root = 0;
+        for (unsigned i = 0; i < skeleton.axes.size(); ++i) {
+            const auto first_root = next_root;
+            while (next_root < roots.size() && roots[next_root].parent == i) ++next_root;
+            const auto& n = g.nodes[skeleton.axes[i].node];
+            const auto& strip = strips[i];
+            if (!strip.size) continue;
+            auto& stats = reports[skeleton.axes[i].node];
+            ++stats.elements[lod];
+            if (n.guide) continue;
+            const bool trunk = n.kind == GrowthKind::stem && !tuft;
+            const auto before = mesh.indices.size();
+            const auto collar = shape_branch_collar(g,skeleton,strips,i,lod,
+                std::max(r.height_meters,r.canopy_radius_meters));
+            mesh.append_tube_strip(std::span(strip.points).first(strip.size), std::span(strip.radii).first(strip.size),
+                strip.sides, 1.F / std::max(.37F, r.trunk_radius_meters * 5.3F),
+                palm && trunk ? .12F : 0.F, 19.F, trunk ? r.trunk_flare * .76F : 0.F,
+                5.F, trunk ? std::max(1.F, std::round(r.trunk_radius_meters * 4.8F)) : 1.F,
+                {.tapered=true, .planted=trunk && !n.input, .snow=g.snow, .collar=collar,
+                 .roots=std::span(roots).subspan(first_root,next_root-first_root),
+                 .birch=g.botany == BotanicalSpecies::silver_birch,
+                 .young=n.kind == GrowthKind::branches && skeleton.axes[i].radii[0] < .046F});
+            stats.triangles[lod] += unsigned((mesh.indices.size()-before)/3);
+            if (!lod) record_surface(surfaces,mesh.indices.size(),n.id);
+        }
+        if (count) {
+            const float fraction = keep[lod];
+            const auto minimum = std::min<std::size_t>(count, palm ? 5 : tuft ? 2 : 4);
+            const auto target = std::clamp(std::size_t(std::lround(fraction * float(count))), minimum, count);
+            float frond_scale = 1.F;
+            if (palm && shoots && lod) {
+                float full_area = 0.F, kept_area = 0.F;
+                for (std::size_t j = 0; j < count; ++j) {
+                    const auto& spray = skeleton.sprays[leaves[priority[j]].source];
+                    full_area += spray.length * spray.width;
+                    if (j < target) kept_area = full_area;
+                }
+                frond_scale = glm::clamp(std::pow(full_area / kept_area, .78F), 1.F, 1.72F);
+            }
+            auto& dest = clusters[lod];
+            const auto fruits = leaves.size() - count;
+            const auto extras = lod == 0 ? fruits : lod == 1 ? (fruits+1)/2 : 0;
+            const auto mixed_blades = lod && !palm && !tuft &&
+                std::ranges::count_if(std::span(priority).first(target),[&](std::size_t k) {
+                    const auto& c = leaves[k].card;
+                    return !c.source.is_fruit() && c.source.leaflets > 1;
+                }) >= 4;
+            dest.reserve(target+extras);
+            for (std::size_t j = 0; j < target+extras; ++j) {
+                const auto& sample = leaves[priority[j < target ? j : count+j-target]];
+                const auto& s = skeleton.sprays[sample.source];
+                auto c = sample.card;
+                // Small individual blades add parallax up close. When the
+                // parent carries larger shoots, keep their area instead of
+                // spending the distance budget on the tiny folded blades.
+                if (lod && mixed_blades && c.source.leaflets == 1 &&
+                    (lod > 1 || (s.seed & 3U) != 0U)) continue;
+                if (palm && !c.source.is_fruit()) {
+                    c.half_extent *= frond_scale;
+                    c.length_ratio /= frond_scale;
+                }
+                if (s.parent != planting_site && strips[s.parent].size) {
+                    const auto& a = skeleton.axes[s.parent];
+                    const float t = s.parent_t * float(a.segments);
+                    const auto k = std::min(unsigned(t), a.segments-1U);
+                    c.center += strips[s.parent].sample(s.parent_t) - glm::mix(a.points[k],a.points[k+1],t - float(k));
+                }
+                if (c.is_ribbon_frond) {
+                    constexpr std::array segmentation{1.F, .68F, .42F, .29F, .18F, .11F};
+                    constexpr std::array tiled{1.F, .41F, .24F, .20F, .18F, .11F};
+                    const float fraction_kept = tile_roots.empty() ? segmentation[lod] : tiled[lod];
+                    c.ribbon_segs = std::max(1U,unsigned(std::lround(float(c.ribbon_segs)*fraction_kept)));
+                }
+                dest.push_back(c);
+            }
+        }
+        if (mesh.indices.empty() && clusters[lod].empty()) {
+            error = "The growth graph has no visible geometry at LOD" + std::to_string(lod) +
+                    ". Enable a visible stem or foliage output.";
+            return false;
+        }
+    }
+    return true;
+}
+
 void build_tiled_tuft_lod(const VegetationRecipe& recipe, std::uint32_t lod,
                           std::span<const std::uint32_t> roots, MeshAccumulator& bark,
                           std::vector<FoliageClusterSpec>& foliage) {
@@ -4185,35 +5421,137 @@ void build_tiled_tuft_lod(const VegetationRecipe& recipe, std::uint32_t lod,
     }
 }
 
-void build_gpu_grass_patch_lod(
-    const VegetationRecipe& recipe,
-    const std::span<const std::uint32_t> tile_roots,
-    const std::uint32_t lod,
-    MeshAccumulator& out_mesh,
-    glm::vec3& out_avg_tint_srgb,
-    std::vector<glm::vec3>& out_centers,
-    std::vector<float>& out_radii) {
-    const bool tiled = !tile_roots.empty();
-    const auto max_blades = tiled ? static_cast<std::uint32_t>(tile_roots.size()) : recipe.grass_blade_count;
-    const float mode_mul = (recipe.foliage_mode == VegetationFoliageMode::bare)
-        ? 0.22F
-        : ((recipe.foliage_mode == VegetationFoliageMode::sparse) ? 0.52F : 1.0F);
-    const float lod_mul = (lod == 0U) ? 1.0F : (lod <= 3U ? recipe.lod_keep_ratios[lod - 1U] :
-        recipe.lod_keep_ratios[2] * (lod == 4U ? 0.46F : 0.20F));
-    const std::uint32_t active_blades = std::clamp(
-        static_cast<std::uint32_t>(std::lround(static_cast<float>(max_blades) * mode_mul * lod_mul)),
-        lod <= 3U ? 8U : (lod == 4U ? 4U : 2U),
-        max_gpu_grass_blades_per_patch);
-    const std::uint32_t segs = (lod == 0U) ? 4U : ((lod == 1U) ? 3U : ((lod == 2U) ? 2U : 1U));
+// Candidate ids and their encoded UVs are shared with the engine's wind and
+// surface picker. Filter in reference space, before selecting any LOD prefix.
+bool accepts_grass_root(const VegetationRecipe& r, std::span<const unsigned> filters, unsigned id,
+                        std::span<GrowthNodeReport> reports) {
+    const auto& graph = *r.graph;
+    const glm::vec2 uv = gpu_grass_root_uv(id);
+    for (auto index : filters) {
+        const auto& n = graph.nodes[index];
+        if (!growth_active(n,r)) continue;
+        const auto key = gpu_grass_hash_u32(r.seed ^ n.seed ^ (n.id * 73991U));
+        const auto f = std::max(1, int(std::lround(n.patch_scale)));
+        float weight = n.probability;
+        if (n.kind == GrowthKind::patch) {
+            if (n.patchiness > 0.F)
+                weight *= glm::mix(1.F, smooth_value_noise_periodic(uv.x,uv.y,f,f,key), n.patchiness);
+        } else {
+            float value = 0.F;
+            switch (n.mask) {
+            case MaskField::noise: value = smooth_value_noise_periodic(uv.x,uv.y,f,f,key); break;
+            case MaskField::height: value = gpu_grass_hash_unit(id * 8U + 2); break;
+            case MaskField::width: value = gpu_grass_hash_unit(id * 8U + 3); break;
+            case MaskField::bend: value = gpu_grass_hash_unit(id * 8U + 4); break;
+            case MaskField::radius: value = glm::length(uv-.5F) * 1.41421356F; break;
+            case MaskField::bands:
+                value = .5F + .5F * std::sin(kTwoPi * (glm::dot(uv,glm::vec2(std::cos(glm::radians(n.yaw)),
+                    std::sin(glm::radians(n.yaw))))*n.patch_scale + gpu_grass_hash_unit(key)));
+                break;
+            }
+            if (value < n.start || value > n.end) weight *= 1.F - n.patchiness;
+        }
+        if (gpu_grass_hash_unit(key ^ id ^ 0x2468bfa7U) >= weight) return false;
+        ++reports[index].elements[0];
+    }
+    return true;
+}
 
-    // Build deterministic tussock attractors within patch disk so tufts look organic rather than grid-uniform
-    struct ScoredBlade {
-        std::uint32_t blade_index = 0U;
-        float score = 0.0F;
-        glm::vec3 mid_pos{0.0F};
-        EvaluatedClusterAppearance app{};
+// A quadratic spine with a tip displacement d deviates from its chords by
+// d/(4*N*N). Include the authored bend envelope. Keep the same tip and roots
+// for both indexed triangles and the sequential meshlet builder.
+unsigned grass_segments(const VegetationRecipe& r, const GrowthNode& node, float detail, unsigned id, unsigned lod) {
+    const auto tip = evaluate_gpu_grass_blade(id,.5F,1.F,0.F).position;
+    const auto base = evaluate_gpu_grass_blade(id,.5F,0.F,0.F).position;
+    const auto bend = glm::length(glm::vec2(tip.x-base.x,tip.z-base.z)) +
+                      (r.grass_wind.enabled ? r.grass_wind.bend * tip.y * tip.y : gpu_grass_max_wind_displacement);
+    constexpr std::array scales{1.F,2.6F,5.6F,16.F,32.F,64.F};
+    const float tolerance = node.blade_error_mm * .001F * scales.at(lod) / detail;
+    const auto needed = unsigned(std::ceil(.5F * std::sqrt(bend / tolerance)));
+    constexpr std::array limits{8U,3U,2U,1U,1U,1U};
+    return std::clamp(needed, 1U, std::min(node.segments, limits.at(lod)));
+}
+
+struct ScoredBlade {
+    unsigned blade_index = 0;
+    float score = 0.F;
+    glm::vec3 mid_pos{};
+    EvaluatedClusterAppearance app{};
+    unsigned order{}, segments{};
+};
+
+// Prefer blades whose projected footprint fills holes between existing shoots.
+// Re-rank only the accepted roots. Never change their rest pose or add a blade
+// in a painted gap. Wrapping the probes accounts for the next tile at a seam.
+void rank_grass_coverage(std::vector<ScoredBlade>& plan, float pitch) {
+    constexpr unsigned edge = 40;
+    struct Candidate {
+        std::array<unsigned,18> cells{};
+        float area{}, side_area{}, benefit{};
+        unsigned index{};
     };
+    std::array<unsigned, std::size_t{edge}*edge> density{};
+    const auto evaluate = [&](const Candidate& p) {
+        float open = 0;
+        for (const auto cell : p.cells) open += 1.F / (1.F + float(density[cell]));
+        return p.area * open / float(p.cells.size()) + p.side_area * .075F;
+    };
+    std::vector<Candidate> candidates;
+    candidates.reserve(plan.size());
+    for (unsigned i = 0; i < plan.size(); ++i) {
+        const auto id = plan[i].blade_index;
+        const auto left = evaluate_gpu_grass_blade(id, 0.F, 0.F).position;
+        const auto right = evaluate_gpu_grass_blade(id, 1.F, 0.F).position;
+        const auto tip = evaluate_gpu_grass_blade(id, .5F, 1.F).position;
+        const auto mid = .5F*(left+right);
+        const auto width = glm::length(right-left);
+        Candidate p;
+        p.index = i;
+        p.area = width * glm::length(glm::vec2(tip.x-mid.x,tip.z-mid.z));
+        p.side_area = width * tip.y;
+        // A coarse blade is one triangle. Equal area bands are denser near
+        // its wide base. Use the same samples for all prefix sizes.
+        for (unsigned j = 0; j < p.cells.size(); ++j) {
+            const auto band = j/3U;
+            const float t = 1.F - std::sqrt(1.F - (float(band)+.5F)/6.F);
+            auto point = glm::mix(glm::mix(left,right,(float(j%3)+.5F)/3.F),tip,t);
+            const auto uv = glm::fract(glm::vec2(point.x,point.z) / pitch + .5F);
+            const auto cell = glm::min(glm::uvec2(uv * float(edge)),glm::uvec2(edge-1));
+            p.cells[j] = cell.x + cell.y * edge;
+        }
+        p.benefit = evaluate(p);
+        candidates.push_back(p);
+    }
+    const auto less = [](const Candidate& a, const Candidate& b) {
+        return a.benefit != b.benefit ? a.benefit < b.benefit : a.index > b.index;
+    };
+    // The coverage benefit only decreases. A cached score is an upper bound,
+    // so only a candidate at the top of the heap needs a fresh evaluation.
+    std::ranges::make_heap(candidates, less);
+    std::vector<ScoredBlade> ranked;
+    ranked.reserve(plan.size());
+    while (!candidates.empty()) {
+        std::ranges::pop_heap(candidates, less);
+        auto& p = candidates.back();
+        p.benefit = evaluate(p);
+        if (candidates.size() > 1 && less(p,candidates.front())) {
+            std::ranges::push_heap(candidates, less);
+            continue;
+        }
+        ranked.push_back(plan[p.index]);
+        for (auto cell : p.cells) ++density[cell];
+        candidates.pop_back();
+    }
+    plan.swap(ranked);
+}
 
+// Lay out the entire reference patch once. All six levels draw prefixes
+// of the post-mask population. A prune stroke cannot backfill the hole
+// with a previously hidden blade or promote more blades into a coarser LOD.
+std::vector<ScoredBlade> plan_grass_patch(const VegetationRecipe& recipe, std::span<const unsigned> tile_roots,
+                                          std::span<GrowthNodeReport> reports) {
+    const bool tiled = !tile_roots.empty();
+    const auto max_blades = tiled ? unsigned(tile_roots.size()) : recipe.grass_blade_count;
     constexpr std::size_t kTussockCount = 6U;
     std::array<glm::vec2, kTussockCount> tussock_centers{};
     for (std::size_t k = 0U; !tiled && k < kTussockCount; ++k) {
@@ -4224,7 +5562,7 @@ void build_gpu_grass_patch_lod(
 
     std::vector<ScoredBlade> scored;
     const auto candidate_count = tiled ? max_blades : max_gpu_grass_blades_per_patch;
-    scored.reserve(tiled ? std::min(active_blades, max_blades) : candidate_count);
+    scored.reserve(candidate_count);
     for (std::uint32_t i = 0U; i < candidate_count; ++i) {
         const auto b = tiled ? tile_roots[i] : i;
         const GpuGrassBladeSample base = evaluate_gpu_grass_blade(b, 0.5F, 0.0F, 0.0F);
@@ -4239,7 +5577,7 @@ void build_gpu_grass_patch_lod(
             std::clamp(rad_dist, 0.0F, 1.0F),
             rnd,
             recipe.foliage_mode == VegetationFoliageMode::bare);
-        if (app.pruned) {
+        if (!recipe.graph && app.pruned) {
             continue;
         }
         float natural_score = 0.0F;
@@ -4258,32 +5596,168 @@ void build_gpu_grass_patch_lod(
             .score = natural_score,
             .mid_pos = mid.position,
             .app = app,
+            .order = spatial_key({xz.x,0,xz.y}),
         });
-        if (tiled && scored.size() == active_blades) break;
     }
-
-    const std::size_t emit_target = std::min<std::size_t>(active_blades, scored.size());
-    if (emit_target < scored.size()) {
-        std::nth_element(
-            scored.begin(),
-            scored.begin() + static_cast<std::ptrdiff_t>(emit_target),
-            scored.end(),
-            [](const ScoredBlade& a, const ScoredBlade& b) noexcept {
-                if (a.score != b.score) {
-                    return a.score > b.score;
-                }
-                return a.blade_index < b.blade_index;
-            });
-        scored.resize(emit_target);
+    if (!tiled) {
+        std::ranges::sort(scored, [](const auto& a, const auto& b) {
+            return a.score != b.score ? a.score > b.score : a.blade_index < b.blade_index;
+        });
+        if (scored.size() > max_blades) scored.resize(max_blades);
     }
+    if (recipe.graph) {
+        const auto& nodes = recipe.graph->nodes;
+        const auto& output = *std::ranges::find(nodes,GrowthKind::blades,&GrowthNode::kind);
+        std::array<unsigned,max_growth_depth> chain{};
+        unsigned first = unsigned(chain.size());
+        for (unsigned id = output.input; id;) {
+            const auto filter = std::ranges::find(nodes,id,&GrowthNode::id);
+            chain.at(--first) = unsigned(filter-nodes.begin());
+            id = filter->input;
+        }
+        const auto filters = std::span(chain).subspan(first);
+        std::erase_if(scored, [&](const auto& blade) {
+            return blade.app.pruned || !accepts_grass_root(recipe,filters,blade.blade_index,reports);
+        });
+        for (const auto index : filters) reports[index].elements.fill(reports[index].elements[0]);
+        rank_grass_coverage(scored, tiled ? grass_tile_pitch(recipe) : 1.5F);
+    }
+    return scored;
+}
 
-    std::sort(scored.begin(), scored.end(), [](const ScoredBlade& a, const ScoredBlade& b) noexcept {
-        return a.blade_index < b.blade_index;
+void pack_blade_strips(std::vector<ScoredBlade>& blades) {
+    // The engine's indexed and mesh-shader paths share a stream. The scan
+    // builder accepts 64 vertices / 96 triangles. Each independent strip has
+    // two more vertices than triangles. Complete strips within a wave avoid
+    // evaluating the same two wind-deformed vertices again in the next wave.
+    std::ranges::sort(blades, [](const auto& a, const auto& b) {
+        return a.order != b.order ? a.order < b.order : a.blade_index < b.blade_index;
     });
+    constexpr unsigned width = 64, window = 24;
+    std::array<ScoredBlade,window> group;
+    std::size_t first = 0;
+    unsigned room = width;
+    while (first < blades.size()) {
+        const unsigned limit = unsigned(std::min(std::size_t(window),blades.size()-first));
+        // A tiny subset sum chooses whole blades in Morton order, preferring
+        // the earliest matching combination in a bounded neighbourhood.
+        std::array<unsigned,width+1> mask{};
+        mask[0] = 1U << window;
+        for (unsigned j = 0; j < limit && !mask.at(room); ++j) {
+            const auto size = blades[first+j].segments*2U + 1U;
+            for (auto v = room; v >= size; --v) {
+                if (mask[v-size] && !mask[v]) mask[v] = mask[v-size] | (1U<<j);
+            }
+        }
+        auto best = room;
+        while (best && !mask.at(best)) --best;
+        const auto chosen = mask.at(best);
+        unsigned written = 0;
+        for (unsigned i = 0; i < limit; ++i)
+            if (chosen & (1U<<i)) group.at(written++) = blades[first+i];
+        const auto packed = written;
+        for (unsigned i = 0; i < limit; ++i)
+            if (!(chosen & (1U<<i))) group.at(written++) = blades[first+i];
+        std::copy_n(group.begin(),limit,blades.begin()+std::ptrdiff_t(first));
+        first += packed;
+        room -= best;
+        if (room >= 3 && first < blades.size()) {
+            // An unavoidable split shares exactly the last pair of vertices.
+            room += width - 2U - (blades[first].segments*2U+1U);
+            ++first;
+        } else room = width;
+    }
+}
 
-    // IMPORTANT: center_tip MUST remain at clamped_t = 1.0F so validate_gpu_grass_submesh passes across all modes!
-    const auto append_blade = [&](const std::uint32_t blade_index) {
+// Stable buckets by strip size preserve the packed vertex counts. Sample
+// the hue field in rest space so it moves with the blade during animation.
+std::size_t group_grass_pigment(std::span<ScoredBlade> blades, const VegetationRecipe& r, unsigned lod) {
+    if (r.color_variation <= 0.F || blades.size() < 64 || lod >= 3)
+        return blades.size();
+    std::array<std::size_t,9> total{}, cool{};
+    std::size_t warm = 0;
+    for (auto& b : blades) {
+        const auto uv = gpu_grass_root_uv(b.blade_index);
+        const float field = smooth_value_noise_periodic(uv.x,uv.y,4,6,r.seed);
+        const float hue = .54F*field+.46F*gpu_grass_hash_unit(b.blade_index ^ (r.seed+47U));
+        b.score = hue;
+        ++total.at(b.segments);
+        if (hue > .598F) ++warm;
+        else ++cool.at(b.segments);
+    }
+    // Only introduce the second material if it can cover full waves.
+    if (warm < 12 || blades.size()-warm < 12) return blades.size();
+    std::array<std::size_t,9> next{};
+    for (std::size_t i=1; i<total.size(); ++i) next[i] = next[i-1]+total[i-1];
+    auto cold_cursor = next;
+    auto warm_cursor = next;
+    for (std::size_t i=1; i<cool.size(); ++i) warm_cursor[i] += cool[i];
+    std::vector<ScoredBlade> sorted(blades.size());
+    for (const auto& b : blades) {
+        auto& cursor = b.score > .598F ? warm_cursor : cold_cursor;
+        sorted[cursor[b.segments]++] = b;
+    }
+    std::size_t best = blades.size();
+    std::size_t verts = 0, score = std::numeric_limits<std::size_t>::max();
+    for (std::size_t j = 0; j < blades.size(); ++j) {
+        auto& b = blades[j];
+        b = sorted[next[b.segments]++];
+        verts += b.segments*2U+1U;
+        if (j < 11 || j+12 >= blades.size()) continue;
+        const auto delta = std::abs(int(j+1)-int(blades.size()-warm));
+        const auto cost = (64U-verts%64U)%64U + std::size_t(delta);
+        if (cost < score) { score = cost; best = j+1; }
+    }
+    return best;
+}
+
+void build_gpu_grass_patch_lod(
+    const VegetationRecipe& recipe,
+    std::span<const unsigned> tile_roots,
+    std::span<const ScoredBlade> plan,
+    unsigned lod,
+    MeshAccumulator& out_mesh,
+    glm::vec3& out_avg_tint_srgb,
+    std::vector<glm::vec3>& out_centers,
+    std::vector<float>& out_radii,
+    std::size_t& pigment_boundary,
+    bool use_pigment,
+    unsigned& emitted) {
+    const bool tiled = !tile_roots.empty();
+    const auto candidate_count = tiled ? unsigned(tile_roots.size()) : max_gpu_grass_blades_per_patch;
+    const auto max_blades = recipe.graph ? unsigned(plan.size()) : tiled ? candidate_count : recipe.grass_blade_count;
+    const float mode_mul = recipe.foliage_mode == VegetationFoliageMode::bare ? .22F :
+                           recipe.foliage_mode == VegetationFoliageMode::sparse ? .52F : 1.F;
+    const float lod_mul = lod == 0 ? 1.F : lod <= 3 ? recipe.lod_keep_ratios[lod-1] :
+        recipe.lod_keep_ratios[2] * (lod == 4 ? .46F : .20F);
+    const float density = recipe.graph ? std::min(1.F,recipe.foliage_density) : 1.F;
+    const auto target = std::clamp(unsigned(std::lround(float(max_blades)*mode_mul*lod_mul*density)),
+        lod <= 3 ? 8U : lod == 4 ? 4U : 2U, max_gpu_grass_blades_per_patch);
+    const auto active = plan.first(std::min<std::size_t>(target,plan.size()));
+    std::vector<ScoredBlade> scored(active.begin(),active.end());
+    emitted = unsigned(scored.size());
+    std::size_t split = scored.size();
+    float twist = 0.F, fold = 0.F;
+    if (recipe.graph) {
+        const auto& output = *std::ranges::find(recipe.graph->nodes,GrowthKind::blades,&GrowthNode::kind);
+        for (auto& blade : scored)
+            blade.segments = grass_segments(recipe,output,recipe.graph->detail,blade.blade_index,lod);
+        pack_blade_strips(scored);
+        if (use_pigment) split = group_grass_pigment(scored,recipe,lod);
+        twist = output.twist;
+        fold = output.rounding;
+    } else {
+        std::ranges::sort(scored,{},&ScoredBlade::blade_index);
+        for (auto& blade : scored) blade.segments = lod == 0 ? 4U : lod == 1 ? 3U : lod == 2 ? 2U : 1U;
+    }
+    unsigned vertices = 0;
+    for (const auto& blade : scored) vertices += blade.segments*2U+1U;
+    out_mesh.vertices.reserve(vertices);
+    out_mesh.indices.reserve(std::size_t{3}*(vertices-2U*emitted));
+
+    const auto append_blade = [&](unsigned blade_index, unsigned segs) {
         const std::uint32_t base_v = static_cast<std::uint32_t>(out_mesh.vertices.size());
+        const auto variation = 2.F*gpu_grass_hash_unit(recipe.seed^(blade_index*7919U))-1.F;
         const auto add_corner = [&](const GpuGrassCorner corner, const float raw_t) {
             const float clamped_t = std::clamp(raw_t, 0.0F, 1.0F);
             const float side_01 = corner == GpuGrassCorner::left_edge
@@ -4291,6 +5765,16 @@ void build_gpu_grass_patch_lod(
                 : (corner == GpuGrassCorner::right_edge ? 1.0F : 0.5F);
             const GpuGrassBladeSample s = evaluate_gpu_grass_blade(blade_index, side_01, clamped_t, 0.0F);
             const auto uv = encode_gpu_grass_uv(blade_index, corner, clamped_t);
+            if (recipe.graph && recipe.grass_wind.enabled) {
+                // The GPU applies the wave to this frame. Avoid the cost of
+                // splitting a strip down its keel just to vary its normals.
+                const auto across = glm::vec3(s.tangent);
+                const float curl = fold*(.56F+.23F*variation)*(2.F*side_01-1.F);
+                const float roll = twist*variation*clamped_t;
+                const auto normal = safe_normalize(s.normal + across*(roll+curl) +
+                    glm::vec3(0,-.26F*clamped_t,0),s.normal);
+                return out_mesh.add_vertex(s.position,normal,{uv[0],uv[1]},compute_tangent_from_normal(normal,across));
+            }
             return out_mesh.add_vertex(s.position, s.normal, glm::vec2(uv[0], uv[1]), s.tangent);
         };
 
@@ -4323,7 +5807,8 @@ void build_gpu_grass_patch_lod(
     glm::vec3 tint_sum(0.0F);
     for (std::size_t idx = 0U; idx < scored.size(); ++idx) {
         const auto& sb = scored[idx];
-        append_blade(sb.blade_index);
+        if (idx == split) pigment_boundary = out_mesh.indices.size();
+        append_blade(sb.blade_index,sb.segments);
         tint_sum += sb.app.color_srgb;
         if (lod == 0U && (idx % 4U == 0U)) {
             out_centers.push_back(sb.mid_pos);
@@ -4331,9 +5816,10 @@ void build_gpu_grass_patch_lod(
         }
     }
     if (scored.empty()) {
-        for (std::uint32_t b = 0U; b < std::min(8U, candidate_count); ++b) {
-            append_blade(tiled ? tile_roots[b] : b);
-        }
+        if (recipe.graph) return;
+        emitted = std::min(8U, candidate_count);
+        for (std::uint32_t b = 0U; b < emitted; ++b)
+            append_blade(tiled ? tile_roots[b] : b,lod == 0 ? 4U : lod == 1 ? 3U : lod == 2 ? 2U : 1U);
         out_avg_tint_srgb = recipe.leaf_dry_srgb;
     } else {
         out_avg_tint_srgb = tint_sum / static_cast<float>(scored.size());
@@ -4650,386 +6136,6 @@ Json grass_wind_json(const GrassWindSettings& wind) {
     return write_text_atomic(out_model_file, asset_json.dump(2), error);
 }
 
-[[nodiscard]] std::vector<VegetationPresetInfo> create_preset_catalog() {
-    std::vector<VegetationPresetInfo> list;
-
-    auto push = [&](const std::string_view id, const std::string_view label, const std::string_view category, VegetationRecipe r) {
-        r.asset_slug = std::string(id);
-        r.display_name = std::string(label);
-        list.push_back(VegetationPresetInfo{
-            .id = std::string(id),
-            .label = std::string(label),
-            .category = std::string(category),
-            .recipe = sanitize_vegetation_recipe(std::move(r)),
-        });
-    };
-
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::grass_patch_gpu;
-        r.seed = 101U;
-        r.height_meters = 0.55F;
-        r.canopy_radius_meters = 1.65F;
-        r.grass_blade_count = 768U;
-        r.grass_tile.enabled = true;
-        r.grass_wind.enabled = true;
-        r.leaf_base_srgb = {0.14F, 0.34F, 0.10F};
-        r.leaf_tip_srgb = {0.36F, 0.64F, 0.19F};
-        r.foliage_gloss = 0.22F;
-        r.lod_keep_ratios = {0.58F, 0.30F, 0.14F};
-        r.collision_kind = VegetationCollisionKind::none;
-        push("meadow_fescue_gpu", "Meadow Fescue (GPU Grass)", "Grass", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::grass_patch_gpu;
-        r.seed = 202U;
-        r.height_meters = 0.62F;
-        r.canopy_radius_meters = 1.65F;
-        r.grass_blade_count = 512U;
-        r.grass_tile.enabled = true;
-        r.grass_wind.enabled = true;
-        r.leaf_base_srgb = {0.40F, 0.36F, 0.15F};
-        r.leaf_tip_srgb = {0.68F, 0.56F, 0.24F};
-        r.dryness_amount = 0.55F;
-        r.foliage_gloss = 0.10F;
-        r.lod_keep_ratios = {0.58F, 0.30F, 0.14F};
-        r.collision_kind = VegetationCollisionKind::none;
-        push("steppe_dry_grass_gpu", "Steppe Dry Grass (GPU)", "Grass", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::grass_tuft;
-        r.seed = 303U;
-        r.height_meters = 0.92F;
-        r.canopy_radius_meters = 0.72F;
-        r.grass_blade_count = 34U;
-        r.leaf_base_srgb = {0.11F, 0.32F, 0.09F};
-        r.leaf_tip_srgb = {0.30F, 0.60F, 0.18F};
-        r.crown_ao = 0.48F;
-        r.foliage_gloss = 0.24F;
-        r.atlas_resolution = 1024U;
-        r.collision_kind = VegetationCollisionKind::none;
-        push("wild_fern_tuft", "Wild Fern Clump", "Tuft", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::grass_tuft;
-        r.seed = 404U;
-        r.height_meters = 1.45F;
-        r.canopy_radius_meters = 0.80F;
-        r.bark_color_srgb = {0.26F, 0.16F, 0.09F};
-        r.grass_blade_count = 44U;
-        r.leaf_base_srgb = {0.18F, 0.36F, 0.13F};
-        r.leaf_tip_srgb = {0.54F, 0.52F, 0.20F};
-        r.dryness_amount = 0.20F;
-        r.foliage_gloss = 0.20F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::none;
-        push("wetland_reed_clump", "Wetland Reed Clump", "Tuft", r);
-        r.grass_tile.enabled = true;
-        r.grass_wind.enabled = true;
-        r.height_meters = 0.50F;
-        r.canopy_radius_meters = 0.36F;
-        r.grass_blade_count = 20U;
-        r.cluster_scale = 0.65F;
-        r.dryness_amount = 0.09F;
-        r.atlas_resolution = 512U;
-        r.bark_resolution = 256U;
-        push("meadow_rush_tile", "Meadow Rush (Mesh Tile)", "Grass", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::bush;
-        r.seed = 505U;
-        r.height_meters = 1.65F;
-        r.canopy_radius_meters = 1.30F;
-        r.trunk_radius_meters = 0.055F;
-        r.bark_color_srgb = {0.26F, 0.20F, 0.14F};
-        r.primary_branches = 8U;
-        r.branch_spread = 0.92F;
-        r.cluster_scale = 1.04F;
-        r.leaf_base_srgb = {0.13F, 0.32F, 0.10F};
-        r.leaf_tip_srgb = {0.34F, 0.58F, 0.16F};
-        r.crown_ao = 0.52F;
-        r.foliage_gloss = 0.18F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::bounds_box;
-        push("forest_hazel_bush", "Forest Hazel Bush", "Bush", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::bush;
-        r.seed = 606U;
-        r.height_meters = 1.12F;
-        r.canopy_radius_meters = 1.08F;
-        r.trunk_radius_meters = 0.050F;
-        r.bark_color_srgb = {0.36F, 0.31F, 0.25F};
-        r.primary_branches = 7U;
-        r.branch_spread = 0.98F;
-        r.foliage_mode = VegetationFoliageMode::sparse;
-        r.foliage_density = 1.05F;
-        r.leaf_base_srgb = {0.25F, 0.34F, 0.18F};
-        r.leaf_tip_srgb = {0.46F, 0.48F, 0.28F};
-        r.dryness_amount = 0.40F;
-        r.crown_ao = 0.44F;
-        r.foliage_gloss = 0.10F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::bounds_box;
-        push("arid_scrub_bush", "Arid Scrub Bush", "Bush", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::broadleaf_tree;
-        r.seed = 1337U;
-        r.height_meters = 8.8F;
-        r.canopy_radius_meters = 2.65F;
-        r.trunk_radius_meters = 0.20F;
-        r.bark_color_srgb = {0.82F, 0.80F, 0.76F};
-        r.primary_branches = 7U;
-        r.branch_levels = 3U;
-        r.branch_spread = 0.65F;
-        r.branch_droop = 0.28F;
-        r.leaf_base_srgb = {0.18F, 0.44F, 0.13F};
-        r.leaf_tip_srgb = {0.42F, 0.68F, 0.20F};
-        r.foliage_gloss = 0.20F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::trunk_cylinder;
-        push("silver_birch", "Silver Birch", "Broadleaf", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::broadleaf_tree;
-        r.seed = 2401U;
-        r.height_meters = 10.8F;
-        r.canopy_radius_meters = 4.4F;
-        r.trunk_radius_meters = 0.46F;
-        r.trunk_flare = 0.56F;
-        r.bark_color_srgb = {0.26F, 0.21F, 0.16F};
-        r.primary_branches = 8U;
-        r.branch_levels = 3U;
-        r.branch_spread = 0.98F;
-        r.leaf_base_srgb = {0.10F, 0.29F, 0.09F};
-        r.leaf_tip_srgb = {0.28F, 0.50F, 0.15F};
-        r.crown_ao = 0.58F;
-        r.foliage_gloss = 0.18F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::trunk_cylinder;
-        push("ancient_oak", "Ancient Oak", "Broadleaf", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::broadleaf_tree;
-        r.seed = 3107U;
-        r.height_meters = 7.8F;
-        r.canopy_radius_meters = 3.2F;
-        r.trunk_radius_meters = 0.24F;
-        r.bark_color_srgb = {0.32F, 0.26F, 0.22F};
-        r.primary_branches = 6U;
-        r.branch_levels = 3U;
-        r.branch_spread = 0.82F;
-        r.leaf_base_srgb = {0.68F, 0.24F, 0.08F};
-        r.leaf_tip_srgb = {0.92F, 0.54F, 0.12F};
-        r.leaf_autumn_srgb = {0.84F, 0.16F, 0.07F};
-        r.autumn_amount = 0.78F;
-        r.crown_ao = 0.48F;
-        r.foliage_gloss = 0.20F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::trunk_cylinder;
-        push("autumn_maple", "Autumn Sugar Maple", "Broadleaf", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::broadleaf_tree;
-        r.seed = 4096U;
-        r.height_meters = 9.0F;
-        r.canopy_radius_meters = 3.5F;
-        r.trunk_radius_meters = 0.36F;
-        r.trunk_flare = 0.48F;
-        r.bark_color_srgb = {0.24F, 0.21F, 0.19F};
-        r.primary_branches = 7U;
-        r.branch_levels = 4U;
-        r.branch_spread = 0.92F;
-        r.foliage_mode = VegetationFoliageMode::bare;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::trunk_cylinder;
-        push("winter_bare_oak", "Winter Bare Oak (Leafless)", "Broadleaf", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::conifer_tree;
-        r.seed = 5150U;
-        r.height_meters = 11.6F;
-        r.canopy_radius_meters = 2.65F;
-        r.trunk_radius_meters = 0.24F;
-        r.bark_color_srgb = {0.42F, 0.25F, 0.16F};
-        r.whorl_count = 8U;
-        r.branch_droop = 0.18F;
-        r.leaf_base_srgb = {0.09F, 0.24F, 0.10F};
-        r.leaf_tip_srgb = {0.18F, 0.38F, 0.16F};
-        r.crown_ao = 0.50F;
-        r.foliage_gloss = 0.22F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::trunk_cylinder;
-        push("nordic_pine", "Nordic Scots Pine", "Conifer", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::conifer_tree;
-        r.seed = 6022U;
-        r.height_meters = 12.8F;
-        r.canopy_radius_meters = 2.2F;
-        r.trunk_radius_meters = 0.26F;
-        r.bark_color_srgb = {0.24F, 0.18F, 0.14F};
-        r.whorl_count = 15U;
-        r.branch_droop = 0.48F;
-        r.leaf_base_srgb = {0.07F, 0.20F, 0.13F};
-        r.leaf_tip_srgb = {0.16F, 0.34F, 0.22F};
-        r.crown_ao = 0.54F;
-        r.foliage_gloss = 0.20F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::trunk_cylinder;
-        push("alpine_spruce", "Alpine Blue Spruce", "Conifer", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::palm_tree;
-        r.seed = 7777U;
-        r.height_meters = 9.2F;
-        r.canopy_radius_meters = 3.35F;
-        r.trunk_radius_meters = 0.21F;
-        r.trunk_lean = 0.42F;
-        r.trunk_curve = 0.62F;
-        r.bark_color_srgb = {0.46F, 0.39F, 0.31F};
-        r.frond_count = 30U;
-        r.frond_arch = 0.58F;
-        r.dry_skirt_ratio = 0.18F;
-        r.leaf_base_srgb = {0.14F, 0.40F, 0.11F};
-        r.leaf_tip_srgb = {0.38F, 0.64F, 0.17F};
-        r.crown_ao = 0.46F;
-        r.foliage_gloss = 0.42F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::trunk_cylinder;
-        push("tropical_coconut_palm", "Tropical Coconut Palm", "Palm", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::palm_tree;
-        r.seed = 8888U;
-        r.height_meters = 7.6F;
-        r.canopy_radius_meters = 2.95F;
-        r.trunk_radius_meters = 0.27F;
-        r.trunk_lean = 0.18F;
-        r.trunk_curve = 0.28F;
-        r.bark_color_srgb = {0.37F, 0.28F, 0.20F};
-        r.frond_count = 36U;
-        r.frond_arch = 0.46F;
-        r.dry_skirt_ratio = 0.28F;
-        r.leaf_base_srgb = {0.19F, 0.39F, 0.16F};
-        r.leaf_tip_srgb = {0.42F, 0.56F, 0.24F};
-        r.dryness_amount = 0.18F;
-        r.crown_ao = 0.48F;
-        r.foliage_gloss = 0.32F;
-        r.atlas_resolution = 1024U;
-        r.bark_resolution = 512U;
-        r.collision_kind = VegetationCollisionKind::trunk_cylinder;
-        push("desert_date_palm", "Desert Date Palm", "Palm", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::broadleaf_tree;
-        r.seed = 913U;
-        r.height_meters = 14.5F;
-        r.canopy_radius_meters = 5.9F;
-        r.trunk_radius_meters = 0.69F;
-        r.buttress_reach_meters = 3.2F;
-        r.trunk_flare = 0.60F;
-        r.primary_branches = 9;
-        r.branch_levels = 3;
-        r.branch_spread = 1.02F;
-        r.fork_asymmetry = .80F;
-        r.bark_style = 6;
-        r.foliage_style = 10;
-        r.bark_color_srgb = {0.43F, 0.38F, 0.30F};
-        r.leaf_base_srgb = {0.20F, 0.32F, 0.105F};
-        r.leaf_tip_srgb = {0.48F, 0.55F, 0.22F};
-        r.autumn_amount = 0;
-        r.foliage_density = 1.22F;
-        r.cluster_scale = 1.02F;
-        r.bark_resolution = 1024;
-        push("rainforest_fig", "Buttressed Rainforest Fig", "Tree", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::palm_tree;
-        r.seed = 614U;
-        r.height_meters = 4.4F;
-        r.canopy_radius_meters = 3.0F;
-        r.trunk_radius_meters = 0.15F;
-        r.frond_count = 19;
-        r.frond_arch = 0.92F;
-        r.dry_skirt_ratio = 0.08F;
-        r.bark_style = 5;
-        r.foliage_style = 6;
-        r.atlas_resolution = 2048;
-        r.bark_color_srgb = {0.29F, 0.23F, 0.17F};
-        r.leaf_base_srgb = {0.22F, 0.37F, 0.12F};
-        r.leaf_tip_srgb = {0.54F, 0.62F, 0.25F};
-        r.autumn_amount = 0;
-        push("rainforest_tree_fern", "Cyathea Tree Fern", "Palm", std::move(r));
-    }
-    {
-        VegetationRecipe r{};
-        r.archetype = VegetationArchetype::grass_tuft;
-        r.seed = 791U;
-        r.height_meters = 1.75F;
-        r.canopy_radius_meters = 1.28F;
-        r.grass_blade_count = 12;
-        r.cluster_scale = 1.70F;
-        r.bark_color_srgb = {0.28F, 0.37F, 0.13F};
-        r.foliage_style = 7;
-        r.leaf_base_srgb = {0.18F, 0.31F, 0.13F};
-        r.leaf_tip_srgb = {0.43F, 0.54F, 0.22F};
-        r.autumn_amount = 0;
-        r.foliage_gloss = 0.25F;
-        r.collision_kind = VegetationCollisionKind::none;
-        push("rainforest_alocasia", "Elephant Ear", "Tuft", std::move(r));
-    }
-
-    for (const auto style : {8U, 9U, 11U}) {
-        VegetationRecipe r{};
-        const bool sword = style == 8U;
-        const bool nest = style == 11U;
-        r.archetype = VegetationArchetype::grass_tuft;
-        r.foliage_style = style;
-        r.seed = 1709U * style;
-        r.height_meters = nest ? 1.17F : sword ? 0.93F : 0.62F;
-        r.canopy_radius_meters = nest ? 0.80F : sword ? 0.78F : 0.64F;
-        r.frond_count = nest ? 17U : sword ? 29U : 33U;
-        r.frond_arch = nest ? 0.65F : sword ? 0.80F : 0.42F;
-        r.foliage_gloss = nest ? 0.60F : sword ? 0.32F : 0.16F;
-        r.bark_style = 5U;
-        r.bark_color_srgb = nest ? glm::vec3(.36F,.29F,.13F) : glm::vec3(.24F,.17F,.08F);
-        r.leaf_base_srgb = nest ? glm::vec3(.36F,.46F,.15F) : sword ? glm::vec3(.23F,.39F,.14F) : glm::vec3(.31F,.44F,.22F);
-        r.leaf_tip_srgb = {.52F,.61F,.25F};
-        r.autumn_amount = 0.0F;
-        r.color_variation = .48F;
-        r.collision_kind = VegetationCollisionKind::none;
-        push(nest ? "inlet_asplenium" : sword ? "inlet_sword_fern" : "inlet_maidenhair",
-             nest ? "Bird's Nest Fern" : sword ? "Creeping Sword Fern" : "Delta Maidenhair", "Tuft", std::move(r));
-    }
-    return list;
-}
-
 } // namespace
 
 std::string_view to_token(const VegetationArchetype archetype) noexcept {
@@ -5195,7 +6301,9 @@ VegetationRecipe sanitize_vegetation_recipe(VegetationRecipe recipe) {
     if (recipe.display_name.empty()) {
         recipe.display_name = recipe.asset_slug;
     } else if (recipe.display_name.size() > 96U) {
-        recipe.display_name.resize(96U);
+        std::size_t end = 96U;
+        while (end && (static_cast<unsigned char>(recipe.display_name[end]) & 0xC0U) == 0x80U) --end;
+        recipe.display_name.resize(end);
     }
 
     recipe.height_meters = clamp_finite(recipe.height_meters, 0.2F, 35.0F, 6.0F);
@@ -5291,15 +6399,14 @@ VegetationRecipe sanitize_vegetation_recipe(VegetationRecipe recipe) {
     return recipe;
 }
 
+PlantGraph graph_from_recipe(const VegetationRecipe& recipe) {
+    return make_plant_graph(recipe, classify_botanical_species(recipe));
+}
+
 float grass_tile_pitch(const VegetationRecipe& recipe) noexcept {
     if (!recipe.grass_tile.enabled || (recipe.archetype != VegetationArchetype::grass_patch_gpu &&
         recipe.archetype != VegetationArchetype::grass_tuft)) return 0.0F;
     return grass_tile_width(recipe) * (1.0F - recipe.grass_tile.overlap);
-}
-
-const std::vector<VegetationPresetInfo>& vegetation_presets() {
-    static const std::vector<VegetationPresetInfo> kCatalog = create_preset_catalog();
-    return kCatalog;
 }
 
 std::optional<VegetationPresetInfo> find_vegetation_preset(const std::string_view preset_id) {
@@ -5318,7 +6425,8 @@ nlohmann::json serialize_vegetation_recipe_json(const VegetationRecipe& raw_reci
     };
     Json root = Json::object();
     root["schema"] = vegetation_recipe_schema;
-    root["version"] = vegetation_recipe_version;
+    root["version"] = r.graph ? vegetation_recipe_version : 1U;
+    if (r.graph) root["graph"] = serialize_plant_graph(*r.graph);
     root["asset_slug"] = r.asset_slug;
     root["display_name"] = r.display_name;
     root["archetype"] = std::string(to_token(r.archetype));
@@ -5588,8 +6696,26 @@ bool deserialize_vegetation_recipe_json(
         }
     }
 
-    out_recipe = sanitize_vegetation_recipe(std::move(r));
+    if (root.contains("version") && root["version"] != 1 && root["version"] != vegetation_recipe_version) {
+        error = "Unsupported vegetation recipe version.";
+        return false;
+    }
+    if (const auto it = root.find("graph"); it != root.end() && !it->is_null()) {
+        if (!read_plant_graph(*it, r.graph.emplace(), error)) return false;
+    } else if (root.contains("version") && root["version"] == vegetation_recipe_version) {
+        error = "Version 2 recipes require a growth graph.";
+        return false;
+    }
+    r = sanitize_vegetation_recipe(std::move(r));
+    if (!validate_plant_graph(r, error)) return false;
+    out_recipe = std::move(r);
     return true;
+}
+
+std::uint32_t GeneratedVegetationAsset::source_node(std::uint32_t first_index) const noexcept {
+    if (first_index % 3) return 0;
+    const auto range = std::ranges::upper_bound(growth_surfaces,first_index,{},&GrowthSurfaceRange::end_index);
+    return range == growth_surfaces.end() ? 0 : range->node_id;
 }
 
 bool generate_vegetation_asset(
@@ -5598,8 +6724,14 @@ bool generate_vegetation_asset(
     std::string& error) {
     error.clear();
     const VegetationRecipe recipe = sanitize_vegetation_recipe(raw_recipe);
+    if (!validate_plant_graph(recipe, error)) return false;
     out_asset = GeneratedVegetationAsset{};
     out_asset.recipe = recipe;
+    auto& reports = out_asset.report.nodes;
+    if (recipe.graph) {
+        reports.reserve(recipe.graph->nodes.size());
+        for (const auto& n : recipe.graph->nodes) reports.push_back({.id = n.id});
+    }
     const auto tile_roots = grass_tile_roots(recipe);
     if (grass_tile_pitch(recipe) > 0.0F && tile_roots.empty()) {
         error = "Set center or edge density above zero to generate a grass tile.";
@@ -5608,34 +6740,71 @@ bool generate_vegetation_asset(
 
     if (recipe.archetype == VegetationArchetype::grass_patch_gpu) {
         glm::vec3 avg_tint_srgb = recipe.leaf_base_srgb;
+        const auto grass_plan = plan_grass_patch(recipe,tile_roots,reports);
         for (std::uint32_t lod = 0U; lod < model_lod_count; ++lod) {
+            std::size_t pigment_boundary = 0;
             MeshAccumulator mesh{};
             glm::vec3 lod_tint{};
             build_gpu_grass_patch_lod(
                 recipe,
                 tile_roots,
+                grass_plan,
                 lod,
                 mesh,
                 lod_tint,
                 out_asset.foliage_cluster_centers,
-                out_asset.foliage_cluster_radii);
+                out_asset.foliage_cluster_radii,
+                pigment_boundary,
+                lod == 0 || out_asset.lod_models.front().submeshes.size() > 1,
+                out_asset.report.blade_counts[lod]);
+            if (mesh.indices.empty()) {
+                error = "All grass roots were removed. Check masks, density and pruning.";
+                return false;
+            }
             if (lod == 0U) {
                 avg_tint_srgb = lod_tint;
             }
+            if (recipe.graph) {
+                const auto& nodes = recipe.graph->nodes;
+                const auto it = std::ranges::find(nodes,GrowthKind::blades,&GrowthNode::kind);
+                auto& stats = reports[std::size_t(it-nodes.begin())];
+                stats.elements[lod] = out_asset.report.blade_counts[lod];
+                stats.triangles[lod] = unsigned(mesh.indices.size()/3);
+                if (!lod) record_surface(out_asset.growth_surfaces,mesh.indices.size(),it->id);
+            }
             CookedModelAsset& model = out_asset.lod_models[lod];
             model.generate_lods = false;
-            model.materials.push_back(make_gpu_grass_material(recipe, avg_tint_srgb));
+            // Authored LODs refer to LOD0 material files. Keep the same
+            // factors in preview when the distant strip uses one colour.
+            model.materials.push_back(lod ? out_asset.lod_models.front().materials.front()
+                                          : make_gpu_grass_material(recipe,avg_tint_srgb));
             model.vertices = std::move(mesh.vertices);
             model.indices = std::move(mesh.indices);
             model.submeshes.push_back(CookedModelSubmesh{
                 .first_index = 0U,
-                .index_count = static_cast<std::uint64_t>(model.indices.size()),
+                .index_count = static_cast<std::uint64_t>(pigment_boundary ? pigment_boundary : model.indices.size()),
                 .material_index = 0U,
                 .name = "grass_blades",
             });
+            if (pigment_boundary) {
+                const auto& g = *recipe.graph;
+                const float mix = std::min(1.F,recipe.color_variation*2.1F)*(1.F-g.snow*.93F);
+                auto late = model.materials.front();
+                late.relative_path = "materials/grass_straw.nanematerial.json";
+                late.name = "grass_straw";
+                late.factors.base_color = glm::mix(glm::vec4(1),glm::vec4(1.F,.84F,.47F,1.F),mix);
+                model.materials.front().factors.base_color = glm::mix(glm::vec4(1),glm::vec4(.43F,.89F,.93F,1.F),mix);
+                model.materials.emplace_back(std::move(late));
+                model.submeshes.push_back(CookedModelSubmesh{
+                    .first_index = pigment_boundary,
+                    .index_count = model.indices.size()-pigment_boundary,
+                    .material_index = 1U,
+                    .name = "grass_straw",
+                });
+            }
             optimize_model_geometry(model);
-            if (!validate_gpu_grass_submesh(model.vertices, model.indices, model.submeshes[0], error)) {
-                error = "Internal GPU grass validation failed on LOD" + std::to_string(lod) + ": " + error;
+            for (const auto& part : model.submeshes) if (!validate_gpu_grass_submesh(model.vertices, model.indices, part, error)) {
+                error.insert(0,"Internal GPU grass validation failed on LOD" + std::to_string(lod) + ": ");
                 return false;
             }
         }
@@ -5665,7 +6834,12 @@ bool generate_vegetation_asset(
         const float k2 = std::clamp(std::max(0.32F, recipe.lod_keep_ratios[1]), 0.25F, k1 - 0.05F);
         const float k3 = std::clamp(std::max(0.18F, recipe.lod_keep_ratios[2]), 0.14F, k2 - 0.05F);
 
-        for (std::uint32_t lod = 0U; lod < model_lod_count; ++lod) {
+        if (recipe.graph) {
+            if (!build_graph_meshes(recipe, tile_roots, bark_meshes, lod_clusters, reports,
+                                    out_asset.growth_surfaces, error)) return false;
+            for (const auto& level : lod_clusters) all_clusters.insert(all_clusters.end(),level.begin(),level.end());
+        }
+        for (std::uint32_t lod = 0U; !recipe.graph && lod < model_lod_count; ++lod) {
             std::vector<FoliageClusterSpec> unused_bark_lod_clusters{};
             std::vector<FoliageClusterSpec>& cluster_sink =
                 (canopy_card_archetype && lod > 0U) ? unused_bark_lod_clusters : lod_clusters[lod];
@@ -5726,6 +6900,21 @@ bool generate_vegetation_asset(
 
         const bool any_bark = !bark_meshes[0].indices.empty();
         const bool any_foliage = !all_clusters.empty();
+        const bool tuft = recipe.archetype == VegetationArchetype::grass_tuft && tile_roots.empty();
+        const bool shrub = recipe.archetype == VegetationArchetype::bush;
+        const bool dense_crown = canopy_card_archetype && lod_clusters[0].size() >= 96 &&
+                                 lod_clusters[3].size() > (shrub ? 12U : 26U);
+        bool project = recipe.graph && recipe.graph->project_canopy && recipe.atlas_resolution >= 512 &&
+                       (dense_crown || (tuft && !lod_clusters[0].empty() && !lod_clusters[2].empty()));
+        if (project) {
+            std::array<LeafSource,canopy_source_tiles> sources{};
+            unsigned used = 0;
+            for (const auto& c : lod_clusters[0]) {
+                if (std::find(sources.begin(),sources.begin()+used,c.source) != sources.begin()+used) continue;
+                if (used == sources.size()) { project = false; break; }
+                sources[used++] = c.source;
+            }
+        }
 
         if (!any_bark && !any_foliage) {
             error = "Generated vegetation model has zero triangles in both bark and foliage submeshes.";
@@ -5752,7 +6941,8 @@ bool generate_vegetation_asset(
                     out_asset.report.alpha_coverage_ratio);
             } else {
                 std::array<AtlasTileStyle, 16U> sprig_tiles{};
-                build_tile_palette<16U>(all_clusters, sprig_tiles);
+                const auto tile_limit = project ? canopy_source_tiles : unsigned(sprig_tiles.size());
+                build_tile_palette<16U>(all_clusters, sprig_tiles, tile_limit);
                 std::size_t cursor = 0U;
                 for (std::uint32_t lod = 0U; lod < model_lod_count; ++lod) {
                     for (auto& c : lod_clusters[lod]) {
@@ -5762,7 +6952,7 @@ bool generate_vegetation_asset(
                 generate_foliage_textures(
                     recipe,
                     species,
-                    sprig_tiles,
+                    std::span(sprig_tiles).first(tile_limit),
                     out_asset.foliage_atlas,
                     out_asset.foliage_normal,
                     out_asset.foliage_orm,
@@ -5785,12 +6975,34 @@ bool generate_vegetation_asset(
         }
 
         Bounds canopy_bounds{};
+        CanopyDepth canopy_depth{.compact = tuft || (shrub && lod_clusters[3].size() < 72)};
+        std::array<FrondProfile,8> wings{};
+        std::array<SprigProfile,16> profiles{};
+        if (recipe.graph && recipe.archetype == VegetationArchetype::palm_tree && any_foliage) {
+            for (unsigned i = 0; i < wings.size(); ++i)
+                wings[i].measure(out_asset.foliage_atlas,i,recipe.alpha_cutoff);
+        } else if (recipe.graph && canopy_card_archetype && any_foliage) {
+            std::array<unsigned,16> max_rows{};
+            for (const auto& c : all_clusters) {
+                if (c.source.is_fruit() || c.is_ribbon_frond) continue;
+                auto& rows = max_rows.at(c.tile_index);
+                rows = std::max(rows,c.card_rows);
+            }
+            for (unsigned i=0; i<profiles.size(); ++i)
+                profiles[i].measure(out_asset.foliage_atlas,i,recipe.alpha_cutoff,max_rows[i]);
+        }
         for (std::uint32_t lod = 0U; lod < model_lod_count; ++lod) {
             CookedModelAsset& model = out_asset.lod_models[lod];
             model.generate_lods = false;
             MeshAccumulator combined{};
 
-            if (any_bark && !bark_meshes[lod].indices.empty()) {
+            const bool project_tuft = tuft && out_asset.report.projected_canopy && lod >= 2;
+            if (project_tuft) {
+                for (auto& stats : reports) {
+                    stats.elements[lod] = 0;
+                    stats.triangles[lod] = 0;
+                }
+            } else if (any_bark && !bark_meshes[lod].indices.empty()) {
                 const std::uint32_t mat_idx = static_cast<std::uint32_t>(model.materials.size());
                 model.materials.push_back(make_bark_material());
                 const std::uint64_t first_idx = combined.indices.size();
@@ -5804,39 +7016,104 @@ bool generate_vegetation_asset(
                 });
             }
 
-            if (!lod_clusters[lod].empty()) {
+            if (!lod_clusters[lod].empty() || project_tuft) {
                 const std::uint32_t mat_idx = static_cast<std::uint32_t>(model.materials.size());
                 model.materials.push_back(make_foliage_material(recipe));
                 const std::uint64_t first_idx = combined.indices.size();
                 float size_boost = 1.0F;
                 if (lod > 0U) {
                     if (canopy_card_archetype) {
-                        const float actual_keep =
+                        float actual_keep =
                             static_cast<float>(lod_clusters[lod].size()) /
                             static_cast<float>(std::max<std::size_t>(1U, lod_clusters[0].size()));
+                        if (recipe.graph) {
+                            const auto area_sum = [](const auto& clusters) {
+                                double sum = 0;
+                                for (const auto& c : clusters) if (!c.source.is_fruit())
+                                    sum += double(c.half_extent)*c.half_extent*c.length_ratio;
+                                return sum;
+                            };
+                            const auto kept = area_sum(lod_clusters[lod]);
+                            if (kept > 0.) actual_keep = float(kept / area_sum(lod_clusters[0]));
+                        }
                         constexpr std::array<float, model_lod_count> kTargetArea{1.0F, 1.06F, 1.15F, 1.25F, 1.38F, 1.50F};
+                        // A dense crown already overlaps in depth. Growing
+                        // every remaining card to cover more than LOD0 wastes
+                        // fragment work, especially in overlapping forests.
+                        constexpr std::array kGraphArea{1.F,.94F,.87F,.81F,.85F,.91F};
+                        const auto& area = recipe.graph ? kGraphArea : kTargetArea;
                         size_boost = std::clamp(
-                            std::sqrt(kTargetArea[lod] / std::max(0.012F, actual_keep)),
+                            std::sqrt(area[lod] / std::max(0.012F, actual_keep)),
                             1.12F,
                             lod <= 3U ? 3.0F : 6.5F);
                     } else {
                         size_boost = (lod == 1U) ? 1.35F : ((lod == 2U) ? 1.75F : 2.20F);
+                        if (tuft && recipe.graph && lod == 1 && !any_bark)
+                            size_boost = 1.16F;
                     }
                 }
                 const auto first_leaf_vertex = combined.vertices.size();
-                for (const auto& c : lod_clusters[lod]) {
-                    append_foliage_cluster_geometry(
-                        combined,
-                        c,
-                        lod,
-                        recipe.atlas_resolution,
-                        size_boost);
+                // Keep individual clumps on their actual sites. A single
+                // depth proxy for a repeated tile shows long grid seams.
+                const float ribbon_width = recipe.graph && !tile_roots.empty() && lod > 0 ?
+                    std::clamp(std::pow(float(lod_clusters[0].size())/float(lod_clusters[lod].size()),.87F),1.F,4.95F) :
+                    size_boost;
+                // Keep a layer of real shoots on the first projected LOD.
+                // They break the outline at grazing angles without inflating
+                // individual sprays to several times their original length.
+                const bool hybrid = !tuft && (lod == 2 || lod == 3) && out_asset.report.projected_canopy &&
+                    (shrub || lod_clusters[3].size() >= 72);
+                const bool use_slices = out_asset.report.projected_canopy && (lod >= 4 || hybrid || project_tuft);
+                if (use_slices) {
+                    auto volume = canopy_bounds;
+                    if (lod == 2 && hybrid) volume.extent *= .92F;
+                    append_canopy_slices(combined.vertices,combined.indices,volume,recipe.atlas_resolution,lod,canopy_depth);
+                    out_asset.report.projection_triangles[lod] = unsigned((combined.indices.size()-first_idx)/3);
                 }
-                if (canopy_card_archetype) {
+                if (!use_slices || hybrid) {
+                    auto samples = std::span{lod_clusters[lod]};
+                    if (hybrid) {
+                        samples = samples.first(lod == 2 ? samples.size() * 2 / 3 : samples.size() * 9 / 20);
+                        size_boost = std::clamp(size_boost * (lod == 2 ? .92F : .95F), 1.12F, 2.35F);
+                    }
+                    for (const auto& c : samples) {
+                        const auto base = combined.vertices.size();
+                        const auto before = combined.indices.size();
+                        const float boost = c.is_ribbon_frond ? ribbon_width : size_boost;
+                        append_foliage_cluster_geometry(combined,c,lod,recipe.atlas_resolution,boost,
+                                                       recipe.archetype == VegetationArchetype::palm_tree,wings,profiles);
+                        if (recipe.graph) {
+                            ++reports[c.node].elements[lod];
+                            reports[c.node].triangles[lod] += unsigned((combined.indices.size()-before)/3);
+                            if (!lod) record_surface(out_asset.growth_surfaces,combined.indices.size(),reports[c.node].id);
+                        }
+                        if (recipe.graph && canopy_card_archetype && lod > 0 && !c.source.is_fruit()) {
+                            // Grow around the original sprig rather than extending
+                            // every enlarged tip out of the crown. Translate whole
+                            // cards at its edges so the triangles keep their area.
+                            auto card = std::span{combined.vertices}.subspan(base);
+                            const auto b = compute_vertex_bounds(card);
+                            const auto half = glm::max(canopy_bounds.extent - b.extent,glm::vec3(0));
+                            const auto pivot = c.center + (b.center - c.center) / size_boost;
+                            const auto target = glm::clamp(pivot,canopy_bounds.center-half,canopy_bounds.center+half);
+                            const float scale = std::min({1.F, canopy_bounds.extent.x / std::max(b.extent.x,1.e-7F),
+                                canopy_bounds.extent.y / std::max(b.extent.y,1.e-7F),
+                                canopy_bounds.extent.z / std::max(b.extent.z,1.e-7F)});
+                            for (auto& vertex : card) {
+                                auto& p = vertex.position;
+                                const auto fitted = target + std::max(.01F,scale) * (glm::vec3(p[0],p[1],p[2])-b.center);
+                                p = {fitted.x,fitted.y,fitted.z};
+                            }
+                        }
+                    }
+                }
+                if (tuft && project && lod == 0) {
+                    canopy_bounds = compute_vertex_bounds(combined.vertices);
+                } else if (canopy_card_archetype && !use_slices) {
                     auto leaves = std::span{combined.vertices}.subspan(first_leaf_vertex);
                     if (lod == 0U) {
                         canopy_bounds = compute_vertex_bounds(leaves);
-                    } else {
+                    } else if (!recipe.graph) {
                         for (auto& vertex : leaves) {
                             auto& p = vertex.position;
                             const auto bounded = glm::clamp(glm::vec3(p[0], p[1], p[2]),
@@ -5855,7 +7132,19 @@ bool generate_vegetation_asset(
 
             model.vertices = std::move(combined.vertices);
             model.indices = std::move(combined.indices);
+            // No prepared LOD ranges yet. The SDK deduplicates vertices but
+            // keeps the original triangle order used by the editor picker.
             optimize_model_geometry(model);
+            // Decide after LOD1 so petioles count toward the actual budget.
+            // Compact projections use 48, 36, 20 and 12 triangles at LOD2–5.
+            if (lod == 1 && project && (!tuft || model.indices.size() > std::size_t{48} * 3)) {
+                out_asset.report.projected_canopy = project_canopy_slices(out_asset,canopy_bounds,canopy_depth);
+                std::size_t covered = 0;
+                const auto& pixels = out_asset.foliage_atlas.pixels;
+                const auto cutoff = to_unorm8(recipe.alpha_cutoff);
+                for (std::size_t i = 3; i < pixels.size(); i += 4) covered += pixels[i] >= cutoff;
+                out_asset.report.alpha_coverage_ratio = float(covered) * 4.F / float(pixels.size());
+            }
         }
 
         out_asset.bounds = compute_vertex_bounds(out_asset.lod_models[0].vertices);
@@ -5887,7 +7176,23 @@ bool generate_vegetation_asset(
     std::uint64_t total_verts = 0U;
     std::uint64_t total_indices = 0U;
     for (std::uint32_t lod = 0U; lod < model_lod_count; ++lod) {
-        const auto& m = out_asset.lod_models[lod];
+        auto& m = out_asset.lod_models[lod];
+        m.vegetation = true;
+        // Each file represents one authored level. Supply its local ranges
+        // to the same scan builder that prepares the final runtime asset.
+        for (auto& sub : m.submeshes) {
+            sub.lod_first[0] = static_cast<unsigned>(sub.first_index);
+            sub.lod_count[0] = static_cast<unsigned>(sub.index_count);
+            auto& tris = sub.name == "bark_wood" ? rep.wood_triangles : rep.leaf_triangles;
+            tris[lod] += static_cast<unsigned>(sub.index_count / 3);
+        }
+        const auto prepared = prepare_meshlets(m, MeshShaderMode::vegetation,maximum_prepared_asset_bytes);
+        for (const auto& ranges : prepared.submeshes) {
+            rep.meshlets[lod] += ranges[0].count;
+            for (unsigned j = 0; j < ranges[0].count; ++j)
+                rep.meshlet_vertices[lod] += prepared.words.at(ranges[0].first_word + j*8U + 2U);
+        }
+        rep.meshlet_bytes_total += prepared.words.size() * sizeof(std::uint32_t);
         rep.vertices[lod] = static_cast<std::uint32_t>(m.vertices.size());
         rep.triangles[lod] = static_cast<std::uint32_t>(m.indices.size() / 3U);
         rep.submeshes[lod] = static_cast<std::uint32_t>(m.submeshes.size());
@@ -6160,6 +7465,15 @@ bool export_vegetation_preview_package(
         out_lod_relative_paths[level] = base + slug + "_lod" + std::to_string(level) + ".naneasset.json";
     }
     return true;
+}
+
+bool save_vegetation_recipe(const std::filesystem::path& path, const VegetationRecipe& recipe, std::string& error) {
+    if (!path_to_generic_utf8(path.filename()).ends_with(".naneveg.json")) {
+        error = "Use a .naneveg.json file for vegetation recipes.";
+        return false;
+    }
+    if (!validate_plant_graph(recipe,error)) return false;
+    return write_text_atomic(path, serialize_vegetation_recipe_json(recipe).dump(2),error);
 }
 
 bool open_vegetation_package(

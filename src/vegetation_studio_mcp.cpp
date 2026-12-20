@@ -329,6 +329,31 @@ std::mutex g_stdout_write_mutex;
         true));
 
     tools.push_back(make_tool_entry(
+        "veg.edit_graph",
+        "Edit the procedural plant graph. Select input by node id, 0 for ground. Updates are validated before application.",
+        object_schema(Json{
+            {"action", Json{{"type","string"},{"enum",Json::array({"new","clear","convert","output","add","duplicate","delete",
+                "duplicate_branch","delete_branch","copy_branch","paste_branch","toggle","update","connect",
+                "arrange","select","pick","undo","redo","view","choose_variant"})}}},
+            {"x", Json{{"type","number"},{"minimum",0},{"maximum",1},
+                {"description","Horizontal Hero viewport coordinate for pick, from the left."}}},
+            {"y", Json{{"type","number"},{"minimum",0},{"maximum",1},
+                {"description","Vertical Hero viewport coordinate for pick, from the top."}}},
+            {"index", Json{{"type","integer"},{"minimum",0},{"maximum",3},
+                {"description","Zero-based comparison slot to open in Hero with choose_variant."}}},
+            {"archetype", Json{{"type","string"},{"enum",Json::array({"broadleaf_tree","conifer_tree","palm_tree",
+                "bush","grass_tuft","grass_patch_gpu"})}}},
+            {"background", Json{{"type","boolean"},{"description","Coalesce edits and rebuild the preview on a worker."}}},
+            {"id", Json{{"type","integer"},{"minimum",1}}},
+            {"input", Json{{"type","integer"},{"minimum",0}}},
+            {"kind", Json{{"type","string"},{"enum",Json::array({"stem","branches","roots","leaves","needles",
+                "ribbons","fronds","fruit","mask"})}}},
+            {"parameters", Json{{"type","object"},{"additionalProperties",true}}},
+            {"visible", Json{{"type","boolean"}}},
+            {"inspector", Json{{"type","boolean"}}}
+        }, Json::array({"action"})), false, false));
+
+    tools.push_back(make_tool_entry(
         "veg.randomize_seed",
         "Assign a new deterministic seed (or explicit seed) and regenerate geometry and textures.",
         object_schema(
@@ -370,14 +395,24 @@ std::mutex g_stdout_write_mutex;
         "veg.redo_paint", "Restore the last undone crown brush gesture or clear.", object_schema(), false, false));
     tools.push_back(make_tool_entry(
         "veg.set_arena",
-        "Switch the live preview arena (hero_single, lod_lineup, grove_100, forest_2500, meadow_10000) and optional spacing.",
+        "Switch the live preview arena. For seasons and variants wait for preview.pending to clear, then read arena.comparison.",
         object_schema(
             Json{
                 {"mode", Json{
                     {"type", "string"},
-                    {"enum", Json::array({"hero_single", "lod_lineup", "grove_100", "forest_2500", "meadow_10000"})},
+                    {"enum", Json::array({"hero_single", "lod_lineup", "grove_100", "forest_2500", "meadow_10000",
+                                          "seasons", "variants"})},
                 }},
                 {"spacing", Json{{"type", "number"}, {"minimum", 0.5}, {"maximum", 60.0}}},
+                {"mesh_shaders", Json{{"type", "boolean"}, {"description", "Toggle meshlet draws if supported."}}},
+                {"lod", Json{{"type", "integer"}, {"minimum", -1}, {"maximum", 5}, {"description", "Hero detail, -1 for automatic."}}},
+                {"ground", Json{{"type", "boolean"}, {"description", "Show grid in the studio or physical ground outdoors."}}},
+                {"studio", Json{{"type", "boolean"}, {"description", "Use a neutral backdrop for hero, LOD and comparisons."}}},
+                {"wireframe", Json{{"type", "boolean"}}},
+                {"voxel_gi", Json{{"type", "boolean"}}},
+                {"sun_hour", Json{{"type", "number"}, {"minimum", 5}, {"maximum", 20.5}}},
+                {"sky_intensity", Json{{"type", "number"}, {"minimum", 0}, {"maximum", 8}}},
+                {"aa", Json{{"type", "string"}, {"enum", Json::array({"off","smaa","smaa_t2x"})}}},
             },
             Json::array({"mode"})),
         false,
@@ -409,6 +444,12 @@ std::mutex g_stdout_write_mutex;
         true));
 
     tools.push_back(make_tool_entry(
+        "veg.save_recipe",
+        "Save an editable .naneveg.json document without cooking it. Existing files require overwrite=true.",
+        object_schema(Json{{"path", Json{{"type","string"}}}, {"overwrite", Json{{"type","boolean"}}}},
+                      Json::array({"path"})), false, true));
+
+    tools.push_back(make_tool_entry(
         "veg.open_from_project",
         "Load a *.naneveg.json or *.naneasset.json vegetation package from disk for lossless editing.",
         object_schema(
@@ -431,10 +472,17 @@ std::mutex g_stdout_write_mutex;
 
     tools.push_back(make_tool_entry(
         "render.get_metrics",
-        "Return real-time Vulkan FPS, 1% low, CPU/GPU timings, active LOD instance counts, and resident GPU memory.",
+        "Return live Vulkan timings, LOD counts, resident GPU bytes and interval means since the last metrics reset.",
         object_schema(),
         true,
         true));
+
+    tools.push_back(make_tool_entry(
+        "render.reset_metrics",
+        "Start a fresh measurement interval and 1% low window after the preview has warmed up. Keeps the scene and camera.",
+        object_schema(),
+        false,
+        false));
 
     tools.push_back(make_tool_entry(
         "capture.screenshot",
@@ -457,11 +505,13 @@ std::mutex g_stdout_write_mutex;
 }
 
 [[nodiscard]] bool is_known_tool(const std::string_view name) noexcept {
-    static constexpr std::array<std::string_view, 17U> kKnownTools{
+    static constexpr std::array<std::string_view, 20U> kKnownTools{
         "veg.list_presets",
         "veg.get_state",
         "veg.apply_preset",
         "veg.set_recipe",
+        "veg.edit_graph",
+        "veg.save_recipe",
         "veg.randomize_seed",
         "veg.paint_foliage",
         "veg.clear_paint",
@@ -473,6 +523,7 @@ std::mutex g_stdout_write_mutex;
         "veg.open_from_project",
         "veg.list_project_vegetation",
         "render.get_metrics",
+        "render.reset_metrics",
         "capture.screenshot",
         "engine.quit",
     };

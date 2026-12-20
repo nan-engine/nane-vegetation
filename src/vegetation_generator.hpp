@@ -2,6 +2,7 @@
 
 #include "cooked_model_asset.hpp"
 #include "icon_system.hpp"
+#include "plant_graph.hpp"
 #include "scene_visibility.hpp"
 
 #include <glm/vec3.hpp>
@@ -19,7 +20,7 @@
 namespace nane {
 
 inline constexpr std::string_view vegetation_recipe_schema = "nane.vegetation_recipe";
-inline constexpr std::uint32_t vegetation_recipe_version = 1U;
+inline constexpr std::uint32_t vegetation_recipe_version = 2U;
 inline constexpr std::size_t maximum_vegetation_paint_strokes = 256U;
 
 enum class VegetationArchetype : std::uint8_t {
@@ -74,11 +75,16 @@ struct GrassTileSettings {
     friend bool operator==(const GrassTileSettings&, const GrassTileSettings&) = default;
 };
 
+// Errors in metres for small herbs and shrubs. Reusing the tree distances
+// leaves fine blades at subpixel width before even the first mesh change.
+inline constexpr std::array compact_plant_lod_errors{.011F,.026F,.058F};
+
 struct VegetationRecipe {
     std::string asset_slug{"silver_birch"};
     std::string display_name{"Silver Birch"};
     VegetationArchetype archetype = VegetationArchetype::broadleaf_tree;
     std::uint32_t seed = 1337U;
+    std::optional<PlantGraph> graph{};
 
     float height_meters = 8.2F;
     float canopy_radius_meters = 2.6F;
@@ -132,6 +138,8 @@ struct VegetationRecipe {
         const VegetationRecipe&) = default;
 };
 
+[[nodiscard]] VegetationRecipe new_vegetation_recipe(VegetationArchetype archetype);
+
 struct VegetationPresetInfo {
     std::string id{};
     std::string label{};
@@ -139,10 +147,22 @@ struct VegetationPresetInfo {
     VegetationRecipe recipe{};
 };
 
+struct GrowthNodeReport {
+    unsigned id{};
+    // Branches, sprays, fruits or blades actually emitted by this node.
+    // A grass mask reports roots surviving the mask, before LOD selection.
+    std::array<unsigned, model_lod_count> elements{}, triangles{};
+};
+
 struct VegetationOptimizationReport {
+    std::vector<GrowthNodeReport> nodes;
+    std::array<unsigned, model_lod_count> projection_triangles{};
     std::array<std::uint32_t, model_lod_count> vertices{};
     std::array<std::uint32_t, model_lod_count> triangles{};
     std::array<std::uint32_t, model_lod_count> submeshes{};
+    std::array<unsigned, model_lod_count> meshlets{}, meshlet_vertices{}, blade_counts{};
+    std::array<unsigned, model_lod_count> wood_triangles{}, leaf_triangles{};
+    std::uint64_t meshlet_bytes_total = 0;
     std::array<float, model_lod_count> geometric_errors{0.0F, 0.035F, 0.095F, 0.22F, 0.46F, 0.95F};
     std::uint64_t float_vertex_bytes_total = 0U;
     std::uint64_t packed_vertex_bytes_total = 0U;
@@ -151,8 +171,16 @@ struct VegetationOptimizationReport {
     float estimated_overdraw_factor = 1.0F;
     bool has_foliage_submesh = false;
     bool uses_gpu_grass = false;
+    bool projected_canopy = false;
     std::string budget_grade{"A"};
     std::string budget_notes{};
+};
+
+// Editor-only runs of LOD0 triangles in the picking BVH. They never become
+// submeshes or additional draw commands in the cooked model.
+struct GrowthSurfaceRange {
+    std::uint32_t end_index{};
+    std::uint32_t node_id{};
 };
 
 struct GeneratedVegetationAsset {
@@ -173,6 +201,8 @@ struct GeneratedVegetationAsset {
     Bounds bounds{};
     std::vector<glm::vec3> foliage_cluster_centers{};
     std::vector<float> foliage_cluster_radii{};
+    std::vector<GrowthSurfaceRange> growth_surfaces;
+    [[nodiscard]] std::uint32_t source_node(std::uint32_t first_index) const noexcept;
     VegetationOptimizationReport report{};
 };
 
@@ -262,6 +292,10 @@ struct ProjectVegetationEntry {
     const std::filesystem::path& preview_asset_root,
     std::array<std::string, model_lod_count>& out_lod_relative_paths,
     std::string& error);
+
+/// Persist the authoring document independently of a cooked project package.
+[[nodiscard]] bool save_vegetation_recipe(
+    const std::filesystem::path& path, const VegetationRecipe& recipe, std::string& error);
 
 [[nodiscard]] bool open_vegetation_package(
     const std::filesystem::path& recipe_or_asset_path,

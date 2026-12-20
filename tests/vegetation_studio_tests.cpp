@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -90,7 +91,8 @@ bool materials_equal(
 
 bool test_visible_brush_surface(bool authored_wind) {
     // An asymmetric atlas distinguishes repeat addressing, bilinear filtering and the render-time V flip.
-    GeneratedVegetationAsset asset;
+    auto fixtures = std::make_unique<std::array<GeneratedVegetationAsset, 3>>();
+    auto& [asset, invalid, grass] = *fixtures;
     asset.foliage_atlas = {2, 2, std::vector<std::uint8_t>(16, 0)};
     asset.foliage_atlas.pixels[3] = 255;
     auto& model = asset.lod_models.front();
@@ -122,12 +124,10 @@ bool test_visible_brush_surface(bool authored_wind) {
     if (!expect(front && front->paintable && front->first_index == 6 && front->reference_position == glm::vec3(0) &&
         back && back->first_index == 6 && bark && !bark->paintable && !behind_bark &&
         !picker.pick({3,0,4}, {0,0,-1}, 0), "Leaf mask filtering, backfaces and bark occlusion")) return false;
-    GeneratedVegetationAsset invalid;
     invalid.lod_models.front().submeshes.push_back({.index_count = 3});
     if (!expect(!picker.build(std::move(invalid), error) && picker.pick({0,0,4}, {0,0,-1}, 0).has_value(),
         "A failed index rebuild preserves the resident surface")) return false;
 
-    GeneratedVegetationAsset grass;
     auto& blades = grass.lod_models.front();
     blades.materials.emplace_back().factors.model = MaterialModel::gpu_grass;
     blades.materials.front().coverage = 2;
@@ -200,7 +200,7 @@ bool test_leaf_sky_visibility() {
 
 bool test_all_presets_and_lods() {
     const auto& presets = vegetation_presets();
-    if (!expect(presets.size() == 21U, "Expected 21 curated vegetation presets.")) {
+    if (!expect(presets.size() == 25U, "Expected 25 curated vegetation presets.")) {
         return false;
     }
 
@@ -208,6 +208,8 @@ bool test_all_presets_and_lods() {
     std::string error;
     for (const VegetationPresetInfo& preset : presets) {
         seen_archetypes.insert(preset.recipe.archetype);
+        const bool expects_leaves = preset.id != "winter_bare_oak" &&
+            preset.recipe.archetype != VegetationArchetype::grass_patch_gpu;
         VegetationRecipe restored{};
         if (!expect(deserialize_vegetation_recipe_json(serialize_vegetation_recipe_json(preset.recipe), restored, error) &&
                     restored == sanitize_vegetation_recipe(preset.recipe), "Preset lost a growth or foliage setting on reopen."))
@@ -371,8 +373,7 @@ bool test_all_presets_and_lods() {
                     }
                 }
             }
-            if (preset.recipe.archetype != VegetationArchetype::grass_patch_gpu &&
-                preset.recipe.foliage_mode != VegetationFoliageMode::bare) {
+            if (expects_leaves) {
                 if (!expect(
                         found_foliage_submesh && lod_foliage_area > 0.01,
                         "Preset '" + preset.id + "' LOD" + std::to_string(lod) +
@@ -382,13 +383,15 @@ bool test_all_presets_and_lods() {
                 foliage_areas[lod] = lod_foliage_area;
             }
         }
-        if (preset.recipe.archetype != VegetationArchetype::grass_patch_gpu &&
-            preset.recipe.foliage_mode != VegetationFoliageMode::bare) {
+        if (expects_leaves) {
             if (!expect(
                     foliage_areas[1U] >= 0.65 * foliage_areas[0U] &&
                     foliage_areas[2U] >= 0.60 * foliage_areas[0U] &&
                     foliage_areas[3U] >= 0.50 * foliage_areas[0U],
-                    "Preset '" + preset.id + "' foliage surface area dropped too sharply across LOD1..LOD3.")) {
+                    "Preset '" + preset.id + "' foliage surface area dropped too sharply across LOD1..LOD3. Ratios " +
+                    std::to_string(foliage_areas[1]/foliage_areas[0]) + ", " +
+                    std::to_string(foliage_areas[2]/foliage_areas[0]) + ", " +
+                    std::to_string(foliage_areas[3]/foliage_areas[0]))) {
                 return false;
             }
         }
@@ -403,9 +406,8 @@ bool test_seed_determinism() {
         return false;
     }
 
-    GeneratedVegetationAsset run1{};
-    GeneratedVegetationAsset run2{};
-    GeneratedVegetationAsset diff_seed{};
+    auto fixtures = std::make_unique<std::array<GeneratedVegetationAsset, 3>>();
+    auto& [run1, run2, diff_seed] = *fixtures;
     std::string error;
     if (!expect(generate_vegetation_asset(birch->recipe, run1, error), error) ||
         !expect(generate_vegetation_asset(birch->recipe, run2, error), error)) {
@@ -575,9 +577,8 @@ bool test_foliage_variations_and_painting() {
     VegetationRecipe bare_r = oak->recipe;
     bare_r.foliage_mode = VegetationFoliageMode::bare;
 
-    GeneratedVegetationAsset full_a{};
-    GeneratedVegetationAsset sparse_a{};
-    GeneratedVegetationAsset bare_a{};
+    auto fixtures = std::make_unique<std::array<GeneratedVegetationAsset, 5>>();
+    auto& [full_a, sparse_a, bare_a, pruned_a, painted_a] = *fixtures;
     if (!expect(generate_vegetation_asset(full_r, full_a, error), error) ||
         !expect(generate_vegetation_asset(sparse_r, sparse_a, error), error) ||
         !expect(generate_vegetation_asset(bare_r, bare_a, error), error)) {
@@ -607,7 +608,6 @@ bool test_foliage_variations_and_painting() {
         .mode = VegetationPaintMode::prune_bare,
         .tint_srgb = glm::vec3(1.0F),
     });
-    GeneratedVegetationAsset pruned_a{};
     if (!expect(generate_vegetation_asset(pruned_r, pruned_a, error), error)) {
         return false;
     }
@@ -626,7 +626,6 @@ bool test_foliage_variations_and_painting() {
         .mode = VegetationPaintMode::tint,
         .tint_srgb = glm::vec3(0.95F, 0.12F, 0.85F),
     });
-    GeneratedVegetationAsset painted_a{};
     if (!expect(generate_vegetation_asset(painted_r, painted_a, error), error)) {
         return false;
     }
@@ -661,8 +660,8 @@ bool test_export_import_and_preview_round_trip() {
         return false;
     }
 
-    GeneratedVegetationAsset palm_asset{};
-    GeneratedVegetationAsset grass_asset{};
+    auto fixtures = std::make_unique<std::array<GeneratedVegetationAsset, 2>>();
+    auto& [palm_asset, grass_asset] = *fixtures;
     if (!expect(generate_vegetation_asset(palm->recipe, palm_asset, error), error) ||
         !expect(generate_vegetation_asset(grass->recipe, grass_asset, error), error)) {
         return false;
@@ -870,8 +869,8 @@ bool test_gloss_styles_and_mip_coverage() {
     matte_r.bark_roughness = 0.72F;
     glossy_r.bark_roughness = 0.32F;
 
-    GeneratedVegetationAsset matte_asset{};
-    GeneratedVegetationAsset glossy_asset{};
+    auto fixtures = std::make_unique<std::array<GeneratedVegetationAsset, 4>>();
+    auto& [matte_asset, glossy_asset, styled_asset_a, styled_asset_b] = *fixtures;
     if (!expect(generate_vegetation_asset(matte_r, matte_asset, error), error) ||
         !expect(generate_vegetation_asset(glossy_r, glossy_asset, error), error)) {
         return false;
@@ -887,9 +886,7 @@ bool test_gloss_styles_and_mip_coverage() {
     };
     const CookedModelMaterial* matte_mat = find_foliage_mat(matte_asset.lod_models[0]);
     const CookedModelMaterial* glossy_mat = find_foliage_mat(glossy_asset.lod_models[0]);
-    if (!expect(matte_mat != nullptr && glossy_mat != nullptr, "Missing foliage material for gloss test.")) {
-        return false;
-    }
+    if (!matte_mat || !glossy_mat) return expect(false, "Missing foliage material for gloss test.");
     if (!expect(
             glossy_mat->factors.ior > matte_mat->factors.ior + 0.25F,
             "Expected higher foliage_gloss to increase dielectric IOR.")) {
@@ -934,8 +931,6 @@ bool test_gloss_styles_and_mip_coverage() {
         return false;
     }
 
-    GeneratedVegetationAsset styled_asset_a{};
-    GeneratedVegetationAsset styled_asset_b{};
     if (!expect(generate_vegetation_asset(styled_a, styled_asset_a, error), error) ||
         !expect(generate_vegetation_asset(styled_b, styled_asset_b, error), error)) {
         return false;

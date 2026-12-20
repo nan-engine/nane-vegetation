@@ -1,6 +1,7 @@
 @echo off
 setlocal EnableExtensions
 for %%I in ("%~dp0..") do set "APP_ROOT=%%~fI"
+if not defined NaneTools_DIR if exist "%LOCALAPPDATA%\nane\SDK\0.1.17\windows-release\cmake\NaneToolsConfig.cmake" set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\0.1.17\windows-release\cmake"
 if not defined NaneTools_DIR if exist "%LOCALAPPDATA%\nane\SDK\0.1.8\windows-release\include\nane_vegetation.h" set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\0.1.8\windows-release\cmake"
 if not defined NaneTools_DIR set "NaneTools_DIR=%LOCALAPPDATA%\nane\SDK\windows-release\cmake"
 if not exist "%NaneTools_DIR%\NaneToolsConfig.cmake" (
