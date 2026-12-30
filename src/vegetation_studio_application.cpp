@@ -401,6 +401,7 @@ void print_usage() {
         "Options:\n"
         "  --help, -h                Show this help and exit\n"
         "  --cli-generate            Generate and cook vegetation headlessly (no window)\n"
+        "  --export-skeleton <file>  Write one graph skeleton as JSON headlessly, without cooking\n"
         "  --preset <id>             Built-in preset ID (default: silver_birch)\n"
         "  --seed <uint32>           Override deterministic seed\n"
         "  --season <value>          custom, spring, summer, autumn, winter or all (CLI only for all)\n"
@@ -517,7 +518,7 @@ int VegetationStudioApplication::run(const int argc, char** const argv) {
         print_usage();
         return 0;
     }
-    if (options_.cli_generate) {
+    if (options_.cli_generate || !options_.skeleton_path.empty()) {
         return run_cli_generate(options_);
     }
 
@@ -541,27 +542,39 @@ bool VegetationStudioApplication::parse_cli(
     std::string& error) const {
     error.clear();
     out = VegetationStudioCliOptions{};
+    bool explicit_preset = false;
+    const std::span args(argv,static_cast<std::size_t>(argc));
 
-    auto require_value = [&](int& index, const std::string_view flag, std::string& dst) -> bool {
-        if (index + 1 >= argc || argv[index + 1] == nullptr) {
+    auto require_value = [&](std::size_t& index, const std::string_view flag, std::string& dst) -> bool {
+        const std::string_view value = index+1 < args.size() && args[index+1] ? args[index+1] : "";
+        if (value.empty() || value.starts_with("--")) {
             error = std::string(flag) + " requires a value.";
             return false;
         }
-        dst = argv[++index];
+        dst = value;
+        ++index;
         return true;
     };
 
-    for (int i = 1; i < argc; ++i) {
-        if (argv[i] == nullptr) {
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == nullptr) {
             continue;
         }
-        const std::string_view arg(argv[i]);
+        const std::string_view arg(args[i]);
         if (arg == "--help" || arg == "-h") {
             out.show_help = true;
             return true;
         }
         if (arg == "--cli-generate") {
             out.cli_generate = true;
+            continue;
+        }
+        if (arg == "--export-skeleton") {
+            if (!out.skeleton_path.empty()) {
+                error = "Only one --export-skeleton destination is supported.";
+                return false;
+            }
+            if (!require_value(i, arg, out.skeleton_path)) return false;
             continue;
         }
         if (arg == "--mcp-stdio") {
@@ -590,6 +603,7 @@ bool VegetationStudioApplication::parse_cli(
             if (!require_value(i, arg, out.preset_id)) {
                 return false;
             }
+            explicit_preset = true;
             continue;
         }
         if (arg == "--seed") {
@@ -729,6 +743,17 @@ bool VegetationStudioApplication::parse_cli(
         return false;
     }
 
+    if (!out.skeleton_path.empty()) {
+        if (out.cli_generate || out.mcp_stdio || out.all_seasons || out.variants > 1 ||
+            !out.project_dir.empty() || !out.out_asset_root.empty()) {
+            error = "--export-skeleton writes one JSON file. Omit cooking, project, batch and MCP options.";
+            return false;
+        }
+        if (explicit_preset && !out.open_path.empty()) {
+            error = "Use either --preset or --open with --export-skeleton.";
+            return false;
+        }
+    }
     if (!out.cli_generate && (out.all_seasons || out.variants > 1)) {
         error = "Batch exports require --cli-generate.";
         return false;
@@ -759,6 +784,20 @@ int VegetationStudioApplication::run_cli_generate(
     }
 
     apply_recipe_options(recipe, options);
+
+    if (!options.skeleton_path.empty()) {
+        const auto path = path_from_utf8(options.skeleton_path);
+        std::error_code ec;
+        if (!options.open_path.empty() && std::filesystem::equivalent(path, path_from_utf8(options.open_path), ec)) {
+            std::cerr << "The skeleton destination must differ from the input file.\n";
+            return 1;
+        }
+        if (!export_vegetation_skeleton(path, recipe, error)) {
+            std::cerr << "Skeleton export failed: " << error << '\n';
+            return 1;
+        }
+        return 0;
+    }
 
     std::filesystem::path asset_root;
     if (!options.out_asset_root.empty()) {

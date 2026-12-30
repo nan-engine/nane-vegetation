@@ -293,6 +293,10 @@ struct ProjectVegetationEntry {
     std::array<std::string, model_lod_count>& out_lod_relative_paths,
     std::string& error);
 
+/// Export one graph's growth samples and Hero attachment geometry without baking a model.
+[[nodiscard]] bool export_vegetation_skeleton(
+    const std::filesystem::path& path, const VegetationRecipe& recipe, std::string& error);
+
 /// Persist the authoring document independently of a cooked project package.
 [[nodiscard]] bool save_vegetation_recipe(
     const std::filesystem::path& path, const VegetationRecipe& recipe, std::string& error);

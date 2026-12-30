@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(vegetation_studio VERSION 0.1.3 LANGUAGES C CXX)
+project(vegetation_studio VERSION 0.1.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

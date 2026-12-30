@@ -229,8 +229,8 @@ build\windows-debug\bin\nane_vegetation_studio.exe --smoke-frames 20 --validatio
 build\windows-debug\bin\nane_vegetation_studio.exe --mcp-stdio --validation
 ```
 
-Use `--variants 1..64` and `--season spring|summer|autumn|winter|custom|all`. Only headless
-generation supports multiple outputs. A batch gives every member a distinct slug, such as
+Use `--variants 1..64` and `--season spring|summer|autumn|winter|custom|all`. Only
+`--cli-generate` supports multiple outputs. A batch gives every member a distinct slug, such as
 `ancient_oak_v1_autumn`. Its JSON result contains an `assets` array of paths, seeds, seasons
 and per-asset reports. Each package is validated and published independently. A batch stops
 at the first error and leaves earlier packages in place. With `--season all`, snow applies
@@ -242,6 +242,73 @@ The crown brush groups one drag into one undo step. Use `Ctrl+Z` to undo and
 At the 256-sample limit the current painting stays intact.
 
 Gold dots mark recent crown picks while the studio generates the six LODs and textures in the background. The viewport updates during long drags and finishes the last edits on release. Export uses the current recipe, including dabs whose preview is still baking. `veg.get_state` reports the bake status in `preview.pending` and `preview.error`.
+
+### Export a growth skeleton
+
+Run from the Studio repository or use the full path to the executable.
+
+```powershell
+$studio = '.\build\windows-release\bin\nane_vegetation_studio.exe'
+& $studio --export-skeleton oak.json --preset ancient_oak --season winter --seed 12345
+& $studio --export-skeleton pine.json --preset nordic_pine --season winter --seed 12345
+& $studio --export-skeleton spruce.json --preset winter_spruce --seed 12345
+& $studio --export-skeleton custom.json --open C:\plants\my_tree.naneveg.json --season winter
+```
+
+`--export-skeleton` grows one variant without opening a window, starting Vulkan, generating
+meshes or textures, or publishing a package. Success writes only the requested UTF-8 JSON file
+and exits with code 0. The writer creates missing parent directories and replaces the destination
+atomically. Use a separate filename from any recipe or model. Failure returns a nonzero code
+and a diagnostic on stderr. Do not combine this mode with `--cli-generate`, project destinations,
+`--mcp-stdio`, `--season all` or multiple variants.
+
+Choose either `--preset` (default `silver_birch`) or `--open`. Omitted seed, season and foliage
+settings come from the document. The same overrides as in Hero apply. Use a version 2 graph
+for an exact match. A season override on a legacy recipe converts it to a graph for this run.
+GPU blade patches, unconverted legacy recipes and runs with no axes or sprays return an error.
+
+**JSON contract v1** uses `schema = "nane.vegetation_skeleton"`, `version = 1`, `units = "m"`
+and `up = "Y"`. Coordinates are absolute in the plant's local rest space. The ground is the XZ
+plane at Y = 0. The file includes `slug`, `seed`, `archetype`, `season`, `foliage_mode`,
+`axes` and `sprays`. The same inputs and Studio build give deterministic growth order.
+
+- Both arrays use `node` for the recipe's stable numeric node ID. Each record has its own
+  `seed`, growth `order` within the group, selection `rank`, and nominal growth `length`.
+  `parent` is a zero-based index into `axes` or `null` for a planting site. Parents precede
+  their children. Ignore `parent_t` when the parent is null.
+- An axis has `kind` of `stem`, `branches` or `roots`. `points` lists Hero (LOD0) ring centres
+  as `[x,y,z,radius]` from base to tip. The matching `t` array increases from 0 to 1 and
+  follows the original growth parameter through simplification, rounding and collar insertion.
+  Interpolate at `parent_t` using these knots. Spacing can vary. The first point already
+  includes the parent adjustment and any authored offset.
+- `raw_points` uses the same four components for **every** original growth sample, before
+  simplification, rounding, radius floors and fork support. Its knots are `i / (count - 1)`.
+  Use this array with `raw_base` when fitting your own curves. To retain intentional offsets,
+  move the whole child by the difference between the new and original sockets at `parent_t`.
+- `guide` marks an axis used only to place descendants. `azimuth` is the growth heading in
+  radians from +X towards +Z. `sides` is the Hero radial resolution. When `cone_tip` is true,
+  Hero replaces the last ring with a single tip at its centre. Radii describe the tube before
+  surface shaping such as fluting, base burial and local widening. Where active, `collar`
+  contains `parent_tangent`, `parent_radius` and `strength`.
+- A spray has `kind` of `leaves`, `needles`, `fronds`, `ribbons` or `fruit`. `base` is its Hero
+  attachment at the **start** of the shoot. `raw_base` is its original growth attachment.
+  `direction` is a unit vector and `roll` is in radians. `length` and `width` are full growth
+  dimensions before mesh bending, ground clearance or atlas fitting. The midpoint of the
+  straight shoot is `base + direction * length * 0.5`. `dry` marks a dry frond. Skip
+  `pruned` records to match the brush. Seasonal retention and node activation already apply,
+  so a bare winter tree may have an empty `sprays` array.
+
+This Python helper evaluates a parent centre and radius at an attachment.
+
+```python
+from bisect import bisect_left
+
+def socket(axis, t):
+    knots, points = axis["t"], axis["points"]
+    j = bisect_left(knots, t, lo=1)
+    u = (t - knots[j - 1]) / (knots[j] - knots[j - 1])
+    return [a + (b - a) * u for a, b in zip(points[j - 1], points[j])]
+```
 
 ## Graph editing via MCP
 

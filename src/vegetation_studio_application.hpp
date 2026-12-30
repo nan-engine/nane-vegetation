@@ -56,6 +56,7 @@ struct VegetationStudioCliOptions final {
     std::uint32_t variants = 1;
     std::string slug_override{};
     std::string open_path{};
+    std::string skeleton_path{};
     std::string project_dir{};
     std::string out_asset_root{};
     std::string category_subdir{"models/vegetation"};

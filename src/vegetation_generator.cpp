@@ -671,6 +671,12 @@ struct TubeGrowth {
     bool young = false;
 };
 
+// Keep the nominal tip radius in the skeleton even when the mesh ends in a single vertex.
+[[nodiscard]] bool ends_in_cone(std::span<const glm::vec3> points, std::span<const float> radii) {
+    return radii.back() <= .31F * radii.front() &&
+        radii.back() < glm::distance(points.back(),points[points.size()-2]) * .22F;
+}
+
 struct MeshAccumulator final {
     std::vector<CookedModelVertex> vertices{};
     std::vector<std::uint32_t> indices{};
@@ -746,8 +752,7 @@ struct MeshAccumulator final {
 
         // A terminal cone needs a single tip instead of a short ring and
         // another cap. Thick sawed-off branches retain their full profile.
-        const bool cone = tapered && radii.back() <= .31F * radii.front() &&
-            radii.back() < glm::distance(points.back(),points[points.size()-2]) * .22F;
+        const bool cone = tapered && ends_in_cone(points,radii);
         const auto rings = points.size() - std::size_t(cone);
         float accum_length = 0.0F;
         for (std::size_t r = 0U; r < points.size(); ++r) {
@@ -5141,6 +5146,61 @@ void record_surface(std::vector<GrowthSurfaceRange>& ranges, std::size_t end, un
     else ranges.push_back({unsigned(end),id});
 }
 
+[[nodiscard]] bool grow_graph_skeleton(const VegetationRecipe& r, std::span<const std::uint32_t> tile_roots,
+                                       PlantSkeleton& skeleton, std::string& error) {
+    std::vector<PlantSite> sites;
+    if (tile_roots.empty()) sites.push_back({{}, r.seed});
+    for (const auto id : tile_roots) {
+        const auto p = (gpu_grass_root_uv(id) - .5F) * grass_tile_width(r);
+        sites.push_back({{p.x,0,p.y},gpu_grass_hash_u32(r.seed ^ id)});
+    }
+    return grow_plant(r,sites,skeleton,error);
+}
+
+// The socket moves with the parent curve. Keep any authored offset from the socket
+// instead of snapping the branch or spray to the centre of the parent.
+[[nodiscard]] glm::vec3 attachment_shift(const PlantSkeleton& skeleton, std::span<const AxisStrip> strips,
+                                         unsigned parent, float parent_t) {
+    if (parent == planting_site || !strips[parent].size) return {};
+    const auto& p = skeleton.axes.at(parent);
+    const float t = parent_t * static_cast<float>(p.segments);
+    const std::size_t k = std::min(static_cast<unsigned>(t), p.segments-1U);
+    return strips[parent].sample(parent_t) - glm::mix(p.points.at(k),p.points.at(k+1),t - static_cast<float>(k));
+}
+
+void sample_graph_axes(const VegetationRecipe& r, const PlantSkeleton& skeleton, std::span<AxisStrip> strips,
+                       unsigned lod, bool leafless, std::span<const unsigned> bare = {}) {
+    for (unsigned i = 0; i < skeleton.axes.size(); ++i) {
+        const auto& a = skeleton.axes[i];
+        if (a.parent != planting_site && !strips[a.parent].size) {
+            strips[i] = {};
+            continue;
+        }
+        const auto translation = attachment_shift(skeleton,strips,a.parent,a.parent_t);
+        const bool preserve = lod == 0 || (!bare.empty() && bare[i] >= lod);
+        strips[i] = sample_plant_axis(r,a,lod,leafless,translation,preserve);
+    }
+    // Past LOD1 a full end ring costs more triangles than the entire
+    // simplified twig. Preserve the continuous axes and use cone tips.
+    if (lod <= 1 && (leafless || r.archetype == VegetationArchetype::conifer_tree))
+        support_forks(*r.graph,skeleton,strips);
+}
+
+struct SprayAppearance {
+    glm::vec3 center;
+    float height, radius, variation, roll;
+    EvaluatedClusterAppearance paint;
+};
+
+[[nodiscard]] SprayAppearance spray_appearance(const VegetationRecipe& r, const PlantSpray& s, const GrowthNode& n) {
+    const auto center = s.base + s.direction * (s.length * .46F);
+    const float h = glm::clamp(center.y / r.height_meters, 0.F, 1.F);
+    const float radius = glm::length(glm::vec2(center.x,center.z)) / r.canopy_radius_meters;
+    const float variation = gpu_grass_hash_unit(s.seed ^ 0x129a517bU);
+    const float roll = n.twist * (2.F * gpu_grass_hash_unit(s.seed ^ 107U) - 1.F);
+    return {center,h,radius,variation,roll,evaluate_cluster_appearance(r,s.base,h,radius,variation,s.dry,&n)};
+}
+
 [[nodiscard]] bool build_graph_meshes(
     const VegetationRecipe& r, std::span<const std::uint32_t> tile_roots,
     std::array<MeshAccumulator, model_lod_count>& wood,
@@ -5149,14 +5209,8 @@ void record_surface(std::vector<GrowthSurfaceRange>& ranges, std::size_t end, un
     std::vector<GrowthSurfaceRange>& surfaces,
     std::string& error) {
     const auto& g = *r.graph;
-    std::vector<PlantSite> sites;
-    if (tile_roots.empty()) sites.push_back({{}, r.seed});
-    for (const auto id : tile_roots) {
-        const auto p = (gpu_grass_root_uv(id) - .5F) * grass_tile_width(r);
-        sites.push_back({{p.x,0,p.y},gpu_grass_hash_u32(r.seed ^ id)});
-    }
     PlantSkeleton skeleton;
-    if (!grow_plant(r, sites, skeleton, error)) return false;
+    if (!grow_graph_skeleton(r,tile_roots,skeleton,error)) return false;
     const auto palm = r.archetype == VegetationArchetype::palm_tree;
     const auto tuft = r.archetype == VegetationArchetype::grass_tuft;
     const auto level = r.lod_keep_ratios;
@@ -5185,11 +5239,7 @@ void record_surface(std::vector<GrowthSurfaceRange>& ranges, std::size_t end, un
     for (unsigned index = 0; index < skeleton.sprays.size(); ++index) {
         const auto& s = skeleton.sprays[index];
         const auto& n = g.nodes.at(s.node);
-        const auto center = s.base + s.direction * (s.length * .46F);
-        const float h = glm::clamp(center.y / r.height_meters, 0.F, 1.F);
-        const float radius = glm::length(glm::vec2(center.x,center.z)) / r.canopy_radius_meters;
-        const float variation = gpu_grass_hash_unit(s.seed ^ 0x129a517bU);
-        const auto app = evaluate_cluster_appearance(r, s.base, h, radius, variation, s.dry, &n);
+        const auto [center,h,radius,variation,roll,app] = spray_appearance(r,s,n);
         if (app.pruned) continue;
         FoliageClusterSpec c{};
         c.procedural = true;
@@ -5211,7 +5261,7 @@ void record_surface(std::vector<GrowthSurfaceRange>& ranges, std::size_t end, un
         c.lateral_cup = s.width * .095F;
         const bool single = n.kind == GrowthKind::leaves && c.source.leaflets == 1;
         c.spherize_weight = n.kind == GrowthKind::needles ? .46F : single ? .095F : .32F;
-        c.roll_angle = n.twist * (2.F * gpu_grass_hash_unit(s.seed ^ 107U) - 1.F);
+        c.roll_angle = roll;
         c.color_srgb = app.color_srgb;
         // A tile seeds the shoot outline as well as its fitted mesh. Keep
         // the same partition when seasonal pigment changes on a living shoot.
@@ -5291,24 +5341,7 @@ void record_surface(std::vector<GrowthSurfaceRange>& ranges, std::size_t end, un
     float branch_area = 0.F;
     for (unsigned lod = 0; lod < model_lod_count; ++lod) {
         auto& mesh = wood[lod];
-        for (unsigned i = 0; i < skeleton.axes.size(); ++i) {
-            const auto& a = skeleton.axes[i];
-            auto& strip = strips[i];
-            glm::vec3 translation{};
-            if (a.parent != planting_site) {
-                const auto& prev = strips[a.parent];
-                if (!prev.size) { strip = {}; continue; }
-                const auto& p = skeleton.axes[a.parent];
-                const float t = a.parent_t * float(p.segments);
-                const auto k = std::min(unsigned(t), p.segments-1U);
-                translation = prev.sample(a.parent_t) - glm::mix(p.points[k], p.points[k+1], t - float(k));
-            }
-            strip = sample_plant_axis(r, a, lod, leaves.empty(), translation, !bare.empty() && bare[i] >= lod);
-        }
-        // Past LOD1 a full end ring costs more triangles than the entire
-        // simplified twig. Preserve the continuous axes and use cone tips.
-        if (lod <= 1 && (!bare.empty() || r.archetype == VegetationArchetype::conifer_tree))
-            support_forks(g,skeleton,strips);
+        sample_graph_axes(r,skeleton,strips,lod,leaves.empty(),bare);
         if (!bare.empty())
             branch_area = preserve_branch_coverage(g,skeleton,strips,
                 std::max(r.height_meters,r.canopy_radius_meters),branch_area);
@@ -5373,12 +5406,7 @@ void record_surface(std::vector<GrowthSurfaceRange>& ranges, std::size_t end, un
                     c.half_extent *= frond_scale;
                     c.length_ratio /= frond_scale;
                 }
-                if (s.parent != planting_site && strips[s.parent].size) {
-                    const auto& a = skeleton.axes[s.parent];
-                    const float t = s.parent_t * float(a.segments);
-                    const auto k = std::min(unsigned(t), a.segments-1U);
-                    c.center += strips[s.parent].sample(s.parent_t) - glm::mix(a.points[k],a.points[k+1],t - float(k));
-                }
+                c.center += attachment_shift(skeleton,strips,s.parent,s.parent_t);
                 if (c.is_ribbon_frond) {
                     constexpr std::array segmentation{1.F, .68F, .42F, .29F, .18F, .11F};
                     constexpr std::array tiled{1.F, .41F, .24F, .20F, .18F, .11F};
@@ -7465,6 +7493,97 @@ bool export_vegetation_preview_package(
         out_lod_relative_paths[level] = base + slug + "_lod" + std::to_string(level) + ".naneasset.json";
     }
     return true;
+}
+
+bool export_vegetation_skeleton(const std::filesystem::path& path, const VegetationRecipe& recipe, std::string& error) {
+    error.clear();
+    auto filename = path_to_generic_utf8(path.filename());
+    for (char& c : filename) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (filename.ends_with(".naneveg.json") || filename.ends_with(".naneasset.json")) {
+        error = "Choose a separate skeleton file outside the recipe and model filenames.";
+        return false;
+    }
+    if (!recipe.graph || recipe.archetype == VegetationArchetype::grass_patch_gpu) {
+        error = "Skeleton export requires a growth graph with axes or sprays. Legacy recipes and GPU patches have none.";
+        return false;
+    }
+    const auto r = sanitize_vegetation_recipe(recipe);
+    const auto& g = *r.graph;
+    const auto tile_roots = grass_tile_roots(r);
+    if (grass_tile_pitch(r) > 0.F && tile_roots.empty()) {
+        error = "Set center or edge density above zero to generate a grass tile.";
+        return false;
+    }
+    PlantSkeleton skeleton;
+    if (!grow_graph_skeleton(r,tile_roots,skeleton,error)) return false;
+    if (skeleton.axes.empty() && skeleton.sprays.empty()) {
+        error = "The graph grew no axes or sprays for this season.";
+        return false;
+    }
+
+    // Hero uses a different minimum radius when pruning removes the last spray.
+    const bool leafless = std::ranges::all_of(skeleton.sprays,[&](const PlantSpray& s) {
+        return spray_appearance(r,s,g.nodes.at(s.node)).paint.pruned;
+    });
+    std::vector<AxisStrip> strips(skeleton.axes.size());
+    sample_graph_axes(r,skeleton,strips,0,leafless);
+
+    const auto vec = [](glm::vec3 p) { return Json::array({p.x,p.y,p.z}); };
+    const auto points = [](const auto& axis, unsigned count) {
+        auto result = Json::array();
+        for (unsigned k = 0; k < count; ++k) {
+            const auto p = axis.points.at(k);
+            result.push_back(Json::array({p.x,p.y,p.z,axis.radii.at(k)}));
+        }
+        return result;
+    };
+    const auto record = [&](const auto& item) {
+        const auto& node = g.nodes.at(item.node);
+        return Json{{"node",node.id}, {"kind",growth_names.at(std::to_underlying(node.kind))},
+                    {"parent",item.parent == planting_site ? Json(nullptr) : Json(item.parent)},
+                    {"parent_t",item.parent_t}, {"seed",item.seed}, {"length",item.length},
+                    {"order",item.order}, {"rank",item.rank}};
+    };
+    auto axes = Json::array();
+    const float size = std::max(r.height_meters,r.canopy_radius_meters);
+    for (unsigned i = 0; i < skeleton.axes.size(); ++i) {
+        const auto& a = skeleton.axes.at(i);
+        const bool guide = g.nodes.at(a.node).guide;
+        const auto collar = guide ? BranchCollar{} : shape_branch_collar(g,skeleton,strips,i,0,size);
+        const auto& strip = strips[i];
+        auto entry = record(a);
+        entry["guide"] = guide;
+        entry["azimuth"] = a.azimuth;
+        entry["raw_points"] = points(a,a.segments+1U);
+        entry["points"] = points(strip,strip.size);
+        entry["t"] = std::span(strip.t).first(strip.size);
+        entry["sides"] = strip.sides;
+        entry["cone_tip"] = !guide && ends_in_cone(std::span(strip.points).first(strip.size),
+                                                   std::span(strip.radii).first(strip.size));
+        if (collar.strength > 0.F)
+            entry["collar"] = {{"strength",collar.strength}, {"parent_radius",collar.radius},
+                               {"parent_tangent",vec(collar.parent_tangent)}};
+        axes.push_back(std::move(entry));
+    }
+    auto sprays = Json::array();
+    for (const auto& s : skeleton.sprays) {
+        const auto appearance = spray_appearance(r,s,g.nodes.at(s.node));
+        auto entry = record(s);
+        entry["raw_base"] = vec(s.base);
+        entry["base"] = vec(s.base + attachment_shift(skeleton,strips,s.parent,s.parent_t));
+        entry["direction"] = vec(s.direction);
+        entry["width"] = s.width;
+        entry["roll"] = appearance.roll;
+        entry["dry"] = s.dry;
+        entry["pruned"] = appearance.paint.pruned;
+        sprays.push_back(std::move(entry));
+    }
+    Json doc{{"schema","nane.vegetation_skeleton"}, {"version",1}, {"units","m"}, {"up","Y"},
+             {"slug",r.asset_slug}, {"seed",r.seed}, {"season",season_names.at(std::to_underlying(g.season))},
+             {"archetype",to_token(r.archetype)}, {"foliage_mode",to_token(r.foliage_mode)}};
+    doc["axes"] = std::move(axes);
+    doc["sprays"] = std::move(sprays);
+    return write_text_atomic(path,doc.dump(),error);
 }
 
 bool save_vegetation_recipe(const std::filesystem::path& path, const VegetationRecipe& recipe, std::string& error) {

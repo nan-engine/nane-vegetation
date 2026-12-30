@@ -4,6 +4,7 @@
 #include "gpu_grass.hpp"
 #include "editor_scene_tools.hpp"
 #include "model_lod.hpp"
+#include "plant_growth.hpp"
 #include "studio_brush_history.hpp"
 #include "vegetation_generator.hpp"
 #include "vegetation_surface_picker.hpp"
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -398,6 +400,98 @@ bool test_all_presets_and_lods() {
     }
 
     return expect(seen_archetypes.size() == 6U, "Expected all 6 VegetationArchetype variants covered.");
+}
+
+bool test_skeleton_export() {
+    using Json = nlohmann::json;
+    ScopedTempDir tmp("nane_skeleton");
+    const auto path = tmp.path / "plant.json";
+    const auto xyz = [](const Json& v) {
+        return glm::vec3(v.at(0).get<float>(),v.at(1).get<float>(),v.at(2).get<float>());
+    };
+    std::string error;
+    for (const auto* id : {"ancient_oak","nordic_pine"}) {
+        auto preset = find_vegetation_preset(id);
+        if (!preset || !preset->recipe.graph) return expect(false,"Missing tree graph.");
+        auto& r = preset->recipe;
+        r.seed = 12345;
+        r.graph->season = Season::winter;
+        r.atlas_resolution = 256;
+        r.bark_resolution = 128;
+        if (!export_vegetation_skeleton(path,r,error)) return expect(false,error);
+        const auto doc = Json::parse(std::ifstream(path));
+        auto reordered = r;
+        std::ranges::reverse(reordered.graph.value().nodes);
+        if (!export_vegetation_skeleton(path,reordered,error)) return expect(false,error);
+        if (!expect(Json::parse(std::ifstream(path)) == doc,"Node storage order changed the skeleton.")) return false;
+        PlantSkeleton raw;
+        const std::array sites{PlantSite{{},r.seed}};
+        if (!grow_plant(r,sites,raw,error)) return expect(false,error);
+        const auto& axes = doc.at("axes");
+        const auto& sprays = doc.at("sprays");
+        if (!expect(doc.at("schema") == "nane.vegetation_skeleton" && doc.at("version") == 1 &&
+                    doc.at("seed") == r.seed && doc.at("slug") == id && doc.at("season") == "winter" &&
+                    axes.size() == raw.axes.size() && sprays.size() == raw.sprays.size(),
+                    "Skeleton identity or growth count changed.")) return false;
+        auto hero = std::make_unique<GeneratedVegetationAsset>();
+        if (!generate_vegetation_asset(r,*hero,error)) return expect(false,error);
+        const auto& mesh = hero->lod_models.front();
+        std::size_t first = 0;
+        unsigned checked = 0;
+        for (std::size_t i = 0; i < axes.size(); ++i) {
+            const auto& a = raw.axes[i];
+            const auto& axis = axes[i];
+            const auto& points = axis.at("points");
+            const auto& source = axis.at("raw_points");
+            const auto knots = axis.at("t").get<std::vector<float>>();
+            const auto& node = r.graph->nodes.at(a.node);
+            if (!expect(source.size() == std::size_t{a.segments}+1 && axis.at("node") == node.id &&
+                        (a.parent == planting_site ? axis.at("parent").is_null() : axis.at("parent") == a.parent) &&
+                        axis.at("parent_t") == a.parent_t && points.size() >= 2 && points.size() == knots.size() &&
+                        knots.front() == 0 && knots.back() == 1 &&
+                        std::adjacent_find(knots.begin(),knots.end(),std::greater_equal{}) == knots.end(),
+                        "Invalid attachment, node ID or curve parameter.")) return false;
+            for (unsigned j = 0; j <= a.segments; ++j)
+                if (!expect(xyz(source[j]) == a.points.at(j) && source[j][3] == a.radii.at(j),
+                            "LOD sampling changed a raw growth point.")) return false;
+            if (node.guide) continue;
+            const auto sides = axis.at("sides").get<std::size_t>();
+            const auto rings = points.size() - std::size_t{axis.at("cone_tip").get<bool>()};
+            // Hero preserves triangle order. Check actual ring vertices away from
+            // planted bases, flared shoulders and collar displacement.
+            for (std::size_t j = 0; j < rings; ++j) {
+                const std::size_t stride = j+1 < rings ? 6U : 3U;
+                if (j && !axis.contains("collar") && (node.kind != GrowthKind::stem || j*3 >= points.size())) {
+                    const auto center = xyz(points[j]);
+                    const auto radius = points[j][3].get<float>();
+                    for (unsigned k = 0; k < sides; ++k) {
+                        const auto& p = mesh.vertices.at(mesh.indices.at(first+k*stride)).position;
+                        if (!expect(std::abs(glm::distance(center,{p[0],p[1],p[2]})-radius) < 1e-5F,
+                                    "Exported ring does not match the Hero mesh.")) return false;
+                    }
+                    ++checked;
+                }
+                first += sides*stride;
+            }
+        }
+        if (!expect(checked && first == std::size_t{3}*hero->report.wood_triangles.front(),
+                    "Hero and skeleton have different ring or cone counts.")) return false;
+        // Hero spatially sorts the sprays while the interchange file follows growth order.
+        using Point = std::array<float,3>;
+        std::multiset<Point> expected, actual;
+        for (const auto p : hero->foliage_cluster_centers) expected.insert({p.x,p.y,p.z});
+        for (std::size_t i = 0; i < sprays.size(); ++i) {
+            const auto& s = raw.sprays[i];
+            const auto& entry = sprays[i];
+            if (!expect(xyz(entry.at("raw_base")) == s.base && xyz(entry.at("direction")) == s.direction &&
+                        entry.at("parent") == s.parent && entry.at("parent_t") == s.parent_t &&
+                        entry.at("length") == s.length && entry.at("width") == s.width,
+                        "Spray lost its raw placement or dimensions.")) return false;
+            if (!entry.at("pruned").get<bool>()) actual.insert(entry.at("base").get<Point>());
+        }
+        if (!expect(actual == expected,"Spray bases differ from Hero.")) return false;
+    }
+    return true;
 }
 
 bool test_seed_determinism() {
@@ -1024,7 +1118,7 @@ int main() {
     if (!test_all_presets_and_lods()) {
         return 1;
     }
-    if (!test_seed_determinism()) {
+    if (!test_skeleton_export() || !test_seed_determinism()) {
         return 1;
     }
     if (!test_grass_tiles() || !test_gpu_grass_validation()) {

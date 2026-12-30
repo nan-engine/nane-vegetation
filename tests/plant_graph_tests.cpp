@@ -200,6 +200,20 @@ void test_branch_joints() {
     }
     graph.nodes.back().collar = 0.F;
     check(shape_branch_collar(graph,skeleton,strips,1,0,size).strength == 0.F,"Cannot disable branch collars.");
+
+    // Four slight kinks precede the sharpest turn. The extra rings should
+    // follow curvature even when the first few bends could spend them all.
+    PlantAxis zigzag;
+    zigzag.segments = 6;
+    zigzag.points = {{{0,0,0},{0,1,0},{.4F,2,0},{.4F,3,0},{.8F,4,0},{.8F,5,0},{2,5,0}}};
+    zigzag.radii.fill(.3F);
+    const auto rounded = sample_plant_axis(recipe,zigzag,0,true,{},true);
+    const auto knots = std::span(rounded.t).first(rounded.size);
+    check(rounded.size == 11 && std::ranges::count_if(knots,[](float t) {
+        return t > 4.5F/6.F && t < 5.5F/6.F;
+    }) == 2, "Earlier shallow turns exhausted the fillets before the sharp fork.");
+    graph.nodes.front().rounding = 0.F;
+    check(sample_plant_axis(recipe,zigzag,0,true,{},true).size == 7,"Disabled rounding still inserts rings.");
 }
 
 void test_planting_origin() {

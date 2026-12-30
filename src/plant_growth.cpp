@@ -366,29 +366,51 @@ float preserve_branch_coverage(const PlantGraph& graph, const PlantSkeleton& ske
 namespace {
 // Round the largest turns with a short quadratic arc. Store the original
 // parameter along the arc as well, so every child still samples the same fork.
-void round_bends(AxisStrip& strip, float amount, float size, unsigned lod) {
-    if (amount <= 0.F || strip.size < 3 || lod > 1) return;
+void round_bends(AxisStrip& strip, float size, const GrowthNode& node, unsigned lod) {
+    if (node.rounding <= 0.F || strip.size < 3 || lod > 1) return;
+    // Inserting a ring can overwrite a later control point in the source strip.
     const auto raw = strip;
-    unsigned written = 1, extra = 0;
-    for (unsigned i = 1; i+1 < raw.size; ++i) {
-        const auto a = raw.points[i-1]-raw.points[i], b = raw.points[i+1]-raw.points[i];
+    struct Bend {
+        float before{}, after{}, length{}, turn{};
+        bool split{};
+    };
+    std::array<Bend,max_axis_samples> bends{};
+    for (std::size_t i = 1; i+1 < raw.size; ++i) {
+        const auto a = raw.points.at(i-1)-raw.points.at(i), b = raw.points.at(i+1)-raw.points.at(i);
         const float before = glm::length(a), after = glm::length(b);
-        const float radius = raw.radii[i];
+        const float radius = raw.radii.at(i);
         const float turn = 1.F + std::clamp(glm::dot(a,b)/std::max(.000001F,before*after),-1.F,1.F);
-        const float length = amount*std::min({before*.49F,after*.49F,2.2F*radius});
-        const bool smooth = turn > .013F && turn < 1.7F && length > size*.0019F && radius > size*.003F;
+        const float length = node.rounding*std::min({before*.49F,after*.49F,2.2F*radius});
+        if (turn > .013F && turn < 1.7F && length > size*.0019F && radius > size*.003F)
+            bends.at(i) = {before,after,length,turn};
+    }
+    // An existing ring at the exit from a parent can serve as the collar.
+    // Moving it farther out may force another full ring. Spend the remaining
+    // budget on the sharpest turns, with ties in growth order.
+    const bool collar = node.input && node.collar > 0.F && node.offset == 0.F;
+    const auto candidates = std::span(bends).first(raw.size);
+    for (std::size_t k = 0; !lod && k < max_fillet_rings && raw.size+k+1 < max_axis_samples; ++k) {
+        const auto best = collar && bends.at(1).turn > .052F ? candidates.begin()+1 :
+            std::ranges::max_element(candidates,{},&Bend::turn);
+        if (best->turn <= .052F) break;
+        best->split = true;
+        best->turn = 0.F;
+    }
+    unsigned written = 1;
+    for (std::size_t i = 1; i+1 < raw.size; ++i) {
+        const auto& bend = bends.at(i);
+        const auto a = raw.points.at(i-1)-raw.points.at(i), b = raw.points.at(i+1)-raw.points.at(i);
         const auto sample = [&](float u) {
-            const float l = smooth ? length*(1.F-u)*(1.F-u)/before : 0.F;
-            const float r = smooth ? length*u*u/after : 0.F;
-            strip.points[written] = raw.points[i] + a*l + b*r;
-            strip.t[written] = raw.t[i]*(1.F-l-r)+raw.t[i-1]*l+raw.t[i+1]*r;
-            strip.radii[written] = radius*(1.F-l-r)+raw.radii[i-1]*l+raw.radii[i+1]*r;
+            const float l = bend.length > 0.F ? bend.length*(1.F-u)*(1.F-u)/bend.before : 0.F;
+            const float r = bend.length > 0.F ? bend.length*u*u/bend.after : 0.F;
+            strip.points.at(written) = raw.points.at(i) + a*l + b*r;
+            strip.t.at(written) = raw.t.at(i)*(1.F-l-r)+raw.t.at(i-1)*l+raw.t.at(i+1)*r;
+            strip.radii.at(written) = raw.radii.at(i)*(1.F-l-r)+raw.radii.at(i-1)*l+raw.radii.at(i+1)*r;
             ++written;
         };
-        if (smooth && !lod && turn > .052F && extra < max_fillet_rings && raw.size+extra+1 < max_axis_samples) {
+        if (bend.split) {
             sample(.16F);
             sample(.84F);
-            ++extra;
         } else sample(.5F);
     }
     strip.points.at(written) = raw.points.at(raw.size-1);
@@ -500,7 +522,7 @@ AxisStrip sample_plant_axis(const VegetationRecipe& recipe, const PlantAxis& a,
         if (radius < .0016F) strip.sides = 3U;
         else if (radius < .0042F) strip.sides = std::min(strip.sides,4U);
     }
-    if (a.radii[0] >= size*min_joint_width && !n.guide) round_bends(strip,n.rounding,size,lod);
+    if (a.radii.front() >= size*min_joint_width && !n.guide) round_bends(strip,size,n,lod);
     return strip;
 }
 } // namespace nane
